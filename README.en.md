@@ -5,12 +5,12 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">Edit your website in place. Hand the draft to your agent.</p>
-<p align="center"><strong>0.2.0 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.1.2 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 
 AgentShelf is a native Mac editor for website copy. Connect a GitHub repository and branch, or open a local website folder, edit text on the page, and save a local draft. Review and write the changes back yourself, or hand them to an agent for committing and publishing. A menu bar entry and a Q&A archive are also included. The current interface is in Simplified Chinese.
 
-**New in 0.2.0**: the Q&A archive now has a collection directory and a default reading view, with a Markdown subset, plain-text mode, centralized actions, context menus and repeated paste-and-append. Existing notes, export formats and website drafts remain compatible.
+**0.1.2 revision**: the earlier, unintended `0.2.0` version bump is corrected to `0.1.2`. Future updates increment only the patch version by default unless a minor-version increase is explicitly requested. The Q&A archive has a collection directory and a default reading view, with a Markdown subset, plain-text mode, centralized actions, context menus and repeated paste-and-append. Websites now load only after an explicit start. Existing notes, export formats and website drafts remain compatible.
 
 ## Features
 
@@ -38,7 +38,7 @@ The script builds for the current Mac's architecture and writes these artifacts 
 | --- | --- |
 | `AgentShelf.app` | Native app, including `Contents/Helpers/agentshelf` |
 | `agentshelf` | Standalone CLI for terminals, scripts and agents |
-| `AgentShelf-0.2.0-macOS-<architecture>.zip` | App archive generated with `--zip` |
+| `AgentShelf-0.1.2-macOS-<architecture>.zip` | App archive generated with `--zip` |
 
 Local build artifacts use ad-hoc signing. The script does not perform Developer ID signing or Apple notarization.
 
@@ -46,9 +46,10 @@ Local build artifacts use ad-hoc signing. The script does not perform Developer 
 
 1. Open **网站编辑** (Website editor), then choose **GitHub 仓库** (GitHub repository) or **本地文件夹** (Local folder).
 2. For GitHub, connect an account and choose from its accessible repositories and branches. For a local source, select the website's project root or its `public` folder.
-3. Select a page and click text inside a dashed outline to edit it. Use **预览模式** (Preview mode) to view the page and **保存草稿** (Save draft) to save locally.
-4. Under **下一步** (Next step), review the changes and submit them, or choose **保存并复制给 Agent** (Save and copy for agent) and paste the handoff into your agent chat.
-5. Use **刷新网站** (Refresh website) to read the result. Unsubmitted changes are preserved as a draft and refreshed in the preview first.
+3. Click **开始加载** (Start loading), then select a website page after loading completes. Starting the app or switching sections only restores the previous source candidates without starting a load. Selecting a repository, branch or local folder does not open the website automatically; the right pane stays blank without a placeholder icon or message until loading starts.
+4. Click text inside a dashed outline to edit it. Use **预览模式** (Preview mode) to view the page and **保存草稿** (Save draft) to save locally.
+5. Under **下一步** (Next step), review the changes and submit them, or choose **保存并复制给 Agent** (Save and copy for agent) and paste the handoff into your agent chat.
+6. For a website already loaded, use **刷新网站** (Refresh website) to read the result. Unsubmitted changes are preserved as a draft and refreshed in the preview first.
 
 Writing to GitHub creates a copy update commit on the selected branch. Writing to a local source updates its content file. Deployment is handled by the project's existing workflow; the app reports submission and publishing status separately.
 
@@ -64,11 +65,13 @@ The 0.1.1 network fix is included: read-only GET requests retry at most once aft
 
 ### Q&A collection
 
-1. Copy an agent answer, code or website text, open **问答记录** (Q&A archive), and click **粘贴收藏** (Paste into collection) at the top of the middle directory. **⌃⌥S** also opens the capture panel. Search covers titles, original text and follow-ups; the directory's More menu can create a blank note or import a file.
-2. Selecting a note opens its reading view on the right. The original text and all follow-ups share one scrolling area. The top actions are **复制内容** (Copy content), which copies the original and all follow-ups, **追加内容** (Append content), and **编辑** (Edit).
-3. **更多** (More) offers agent context copying, Markdown export, reload, deletion and **显示纯文本原文** (Show plain-text original). Context menus in both the directory and reading area offer copying, paste-and-append, pasting a new note and deletion.
+1. Use the standard **⌘C** to copy an agent answer, code or website text, open **问答记录** (Q&A archive), and click **粘贴收藏** (Paste into collection) at the top of the middle directory. In the app's main collection reading interface, **⌘V** also opens a new capture panel when an editable input is not focused. Search covers titles, original text and follow-ups; the directory menu can create a blank note or import a file.
+2. Selecting a note opens its reading view on the right. The original text and all follow-ups share one scrolling area. The top actions are **复制内容** (Copy content), which copies the raw original and all follow-ups without adding titles, timestamps or agent instructions, **追加内容** (Append content), and **编辑** (Edit).
+3. The reading view's **更多** (More) menu contains only Markdown export, **显示纯文本原文** (Show plain-text original) and deletion. In a directory record or the reading area, the context menu's **粘贴** (Paste) submenu lets you explicitly choose **新收藏…** (New collection) or **追加到这条收藏…** (Append to this collection). Context menus also provide copy, edit and delete actions.
 4. While editing, use **⌘V** or the native context menu to paste; select text and press **Delete** to remove it. With unsaved changes, the append action becomes **保存并追加…** (Save and append), saving successfully before opening the append panel.
-5. In the capture panel, **粘贴到正文末尾** adds the clipboard at the end. Choose **保存并关闭 / 保存并继续** (Save and close / Save and continue), or **追加并关闭 / 追加并继续** (Append and close / Append and continue). Continue clears the panel. Pressing **⌃⌥S** again reads the new clipboard while keeping the current append destination. Existing panel text is preserved with a notice rather than overwritten automatically.
+5. In the capture panel, use native **⌘V** or **粘贴到正文末尾** (Paste at the end); pasting scrolls to the bottom of the text. Choose **保存并关闭 / 保存并继续** (Save and close / Save and continue), or **追加并关闭 / 追加并继续** (Append and close / Append and continue). Continue clears the panel for the next paste while keeping the current append destination. After an append is saved, the reading area scrolls to the new content.
+
+The app registers no global hotkeys and does not intercept **⌘V** in other apps. Search, title and source fields and the capture body retain native **⌘C / ⌘V** text actions; the menu bar and macOS Services entries remain available. While reading, select text and press **⌘C** to copy that selection, or click blank space to clear it. Metadata, explanations and input placeholders use black text; error and success states retain their semantic colors.
 
 Titles and source URLs can be added later. The source field is collapsed by default and optional. Saving a note does not locate its original agent chat automatically or require a conversation link. Q&A action notices occupy a fixed area below the directory search field and disappear after about four seconds without covering the text.
 
@@ -144,5 +147,7 @@ The app icon master is [`assets/app-icon-v1.png`](assets/app-icon-v1.png). Packa
 ## License
 
 The code in this project is distributed under the **GNU General Public License v3.0 only (GPL-3.0-only)**. See [LICENSE](LICENSE).
+
+Links to GitHub use an official GitHub graphic bundled with the app, without fetching the icon online. GitHub graphics and trademarks belong to GitHub, Inc. and are not covered by this project's GPL code license. They are subject to the [GitHub Logo Policy](https://docs.github.com/en/site-policy/other-site-policies/github-logo-policy) and [official brand guidelines](https://brand.github.com/foundations/logo). See [GitHubMarkNotice.txt](Sources/AgentShelfApp/Resources/GitHubMarkNotice.txt) for the source and notice.
 
 Copyright (C) 2026 dev-zy23.

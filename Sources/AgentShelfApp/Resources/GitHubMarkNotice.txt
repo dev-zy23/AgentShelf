@@ -1,0 +1,8 @@
+GitHubMarkBlack.svg is the unmodified GitHub_Invertocat_Black.svg from GitHub's official logo archive, downloaded 2026-11-30:
+https://brand.github.com/GitHub_Logos.zip
+
+The GitHub and Invertocat marks belong to GitHub, Inc. This asset is not licensed under this project's GPL-3.0-only code license. It is used solely to identify links to GitHub, with no endorsement or affiliation implied.
+
+Official logo usage and permitted linking/integration uses:
+https://brand.github.com/foundations/logo
+https://docs.github.com/en/site-policy/other-site-policies/github-logo-policy

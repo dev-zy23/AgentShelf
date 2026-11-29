@@ -1,10 +1,12 @@
 # Development
 
-The public repository is `dev-zy23/AgentShelf`. The first public release is `0.1.0`. Fixes increment the patch version, features increment the minor version, and a production release uses `1.0.0`.
+The public repository is `dev-zy23/AgentShelf`. The first public release is `0.1.0`. Unless the user explicitly specifies otherwise, every update increments only the patch version, including feature and interaction changes. The previously assigned `0.2.0` was corrected to `0.1.2` at the user's request; continue with `0.1.3`, `0.1.4`, and so on. Do not infer a minor or major bump from scope.
 
 Follow `docs/architecture.md` for ordinary changes. New projects and architecture-wide redesigns use `architecture-kickoff` first. Product name, version, and Bundle ID are defined by `ProductInfo`.
 
 Work directly on `main` for routine changes. Create a separate branch only when there is a concrete need.
+
+After each completed change, run the relevant checks and commit the tested result on `main`. Sync completed application changes to the existing GitHub repository; do not leave finished work uncommitted.
 
 Commit subjects use English `type: summary` or `type(scope): summary`, with lowercase type/scope, an active concise summary, and no trailing period.
 

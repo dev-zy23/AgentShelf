@@ -18,7 +18,7 @@ let package = Package(
         .target(name: "AgentShelfCore", dependencies: ["CSQLite"]),
         .target(name: "AgentShelfWebsite", dependencies: ["AgentShelfCore"], resources: [.process("Resources")]),
         .target(name: "AgentShelfGitHub", dependencies: ["AgentShelfCore", "AgentShelfWebsite"]),
-        .executableTarget(name: "AgentShelfApp", dependencies: ["AgentShelfCore", "AgentShelfGitHub", "AgentShelfWebsite"], resources: [.process("Resources")], linkerSettings: [.linkedFramework("Carbon")]),
+        .executableTarget(name: "AgentShelfApp", dependencies: ["AgentShelfCore", "AgentShelfGitHub", "AgentShelfWebsite"], resources: [.process("Resources")]),
         .executableTarget(name: "AgentShelfCLI", dependencies: ["AgentShelfCore", "AgentShelfGitHub", "AgentShelfWebsite"]),
         .testTarget(name: "AgentShelfCoreTests", dependencies: ["AgentShelfCore"]),
         .testTarget(name: "AgentShelfGitHubTests", dependencies: ["AgentShelfGitHub"]),

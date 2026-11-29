@@ -22,14 +22,15 @@ struct AgentShelfApp: App {
         }
         .defaultSize(width: 1440, height: 880)
         .commands {
+            NoteClipboardCommands(model: model)
             CommandGroup(replacing: .newItem) {
                 Button("新建收藏…") { AppCoordinator.shared.showCapture(text: "") }.keyboardShortcut("n")
-                Button("收藏剪贴板…") { AppCoordinator.shared.captureClipboard() }.keyboardShortcut("s", modifiers: [.command, .shift])
+                Button("收藏剪贴板…") { AppCoordinator.shared.captureClipboard() }
                 Button("从文件导入…") { model.importFile() }.keyboardShortcut("i", modifiers: [.command, .shift])
             }
             CommandGroup(replacing: .appInfo) {
                 Button("关于 \(ProductInfo.name)") {
-                    NSApp.orderFrontStandardAboutPanel(options: [.applicationName: ProductInfo.name, .applicationVersion: ProductInfo.version, .credits: NSAttributedString(string: "网页文字编辑与本机问答记录\n快捷保存：⌃⌥S")])
+                    NSApp.orderFrontStandardAboutPanel(options: [.applicationName: ProductInfo.name, .applicationVersion: ProductInfo.version, .credits: NSAttributedString(string: "网页文字编辑与本机问答记录\n复制：⌘C · 粘贴：⌘V")])
                 }
             }
         }
@@ -39,7 +40,7 @@ struct AgentShelfApp: App {
                 openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true)
             }
             Divider()
-            Button("收藏剪贴板…  ⌃⌥S") { AppCoordinator.shared.captureClipboard() }
+            Button("收藏剪贴板…") { AppCoordinator.shared.captureClipboard() }
             Button("新建收藏…") { AppCoordinator.shared.showCapture(text: "") }
             Button("从文件导入…") { model.importFile() }
             Divider()

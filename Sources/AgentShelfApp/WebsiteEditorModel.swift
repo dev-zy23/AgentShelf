@@ -14,6 +14,7 @@ enum WebsiteSourceChoice: String, CaseIterable, Identifiable {
 @MainActor
 final class WebsiteEditorModel: ObservableObject {
     @Published private(set) var sourceChoice: WebsiteSourceChoice
+    @Published private(set) var selectedFolderURL: URL?
     @Published private(set) var snapshot: WebsiteSnapshot?
     @Published private(set) var document: WebsiteDocument?
     @Published private(set) var preview: WebsitePreview?
@@ -58,6 +59,7 @@ final class WebsiteEditorModel: ObservableObject {
         self.drafts = drafts; self.defaults = defaults
         self.loadTimeout = loadTimeout.isFinite ? max(0.05, min(120, loadTimeout)) : 60
         sourceChoice = WebsiteSourceChoice(rawValue: defaults.string(forKey: "website.sourceChoice") ?? "github") ?? .github
+        if let path = defaults.string(forKey: "website.folderPath") { selectedFolderURL = URL(fileURLWithPath: path) }
     }
 
     var pages: [WebsitePage] { document?.pages ?? [] }
@@ -67,24 +69,34 @@ final class WebsiteEditorModel: ObservableObject {
     var canSubmit: Bool { hasChanges && source != nil && sourceAuthorized && !publishing && !loading && !hasConflict && !offline && !terminating }
     var draftIsCurrent: Bool { guard let document, let draft else { return false }; return (try? document.encodedContent()) == draft.content }
     var submissionLabel: String { location?.kind == .folder ? "保存到本地项目" : "提交文案到分支" }
+    var canStartFolderLoading: Bool { selectedFolderURL != nil || defaults.data(forKey: "website.folderBookmark") != nil }
+    var folderDisplayName: String? { selectedFolderURL?.path ?? (canStartFolderLoading ? "上次选择的网站文件夹" : nil) }
+
+    /// Saving a different selection is separate from opening its contents.
+    /// A previous preview is released only after its pending edits are preserved.
+    @discardableResult func prepareForSelectionChange() async -> Bool {
+        guard !publishing, !terminating else { return false }
+        generation += 1
+        let request = generation
+        loadTask?.cancel(); loadDeadlineTask?.cancel()
+        loading = false; loadProgress = nil; loadStartedAt = nil
+        do { try await preserveCurrentDraft(); try Task.checkCancellation() }
+        catch { if request == generation, !(error is CancellationError) { self.error = error.localizedDescription }; return false }
+        guard request == generation, !terminating else { return false }
+        draftTask?.cancel(); publicationTask?.cancel()
+        webView.release()
+        source = nil; snapshot = nil; document = nil; preview = nil; draft = nil
+        receipt = nil; publication = nil; error = nil; notice = nil; loadFailure = nil
+        hasConflict = false; offline = false; preservationConflict = false; sourceAuthorized = false
+        if let folderAccess { folderAccess.stopAccessingSecurityScopedResource(); self.folderAccess = nil }
+        return true
+    }
 
     func chooseSource(_ choice: WebsiteSourceChoice) async {
         guard choice != sourceChoice, !publishing, !terminating else { return }
-        generation += 1
-        let request = generation
-        loadTask?.cancel(); loadDeadlineTask?.cancel(); loading = false; loadProgress = nil; loadStartedAt = nil
-        do { try await preserveCurrentDraft(); try Task.checkCancellation() }
-        catch { if request == generation, !(error is CancellationError) { self.error = error.localizedDescription }; return }
-        guard request == generation else { return }
-        draftTask?.cancel()
-        webView.release()
-        source = nil; snapshot = nil; document = nil; preview = nil; draft = nil
-        receipt = nil; publication = nil; error = nil; hasConflict = false; offline = false
-        preservationConflict = false
+        guard await prepareForSelectionChange() else { return }
         sourceChoice = choice
-        if choice != .folder, let folderAccess { folderAccess.stopAccessingSecurityScopedResource(); self.folderAccess = nil }
         defaults.set(choice.rawValue, forKey: "website.sourceChoice")
-        if choice == .folder { await restoreFolder() }
     }
 
     func openFolder() {
@@ -95,33 +107,45 @@ final class WebsiteEditorModel: ObservableObject {
         guard panel.runModal() == .OK, let directory = panel.url else { return }
         Task {
             guard !publishing, !terminating else { return }
-            let request = generation
-            do { try await preserveCurrentDraft(); try Task.checkCancellation() }
-            catch { self.error = error.localizedDescription; return }
-            guard request == generation, !publishing, !terminating else { return }
-            if let folderAccess { folderAccess.stopAccessingSecurityScopedResource() }
-            folderAccess = directory.startAccessingSecurityScopedResource() ? directory : nil
-            if let bookmark = try? directory.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
-                defaults.set(bookmark, forKey: "website.folderBookmark")
-            }
-            defaults.set(directory.path, forKey: "website.folderPath")
-            sourceChoice = .folder
-            defaults.set(sourceChoice.rawValue, forKey: "website.sourceChoice")
-            await open(LocalFolderWebsiteSource(directory: directory), force: true)
+            await selectFolder(directory)
         }
     }
 
+    @discardableResult func selectFolder(_ directory: URL) async -> Bool {
+        guard await prepareForSelectionChange() else { return false }
+        let hasAccess = directory.startAccessingSecurityScopedResource()
+        defer { if hasAccess { directory.stopAccessingSecurityScopedResource() } }
+        if let bookmark = try? directory.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
+            defaults.set(bookmark, forKey: "website.folderBookmark")
+        } else { defaults.removeObject(forKey: "website.folderBookmark") }
+        selectedFolderURL = directory
+        defaults.set(directory.path, forKey: "website.folderPath")
+        sourceChoice = .folder
+        defaults.set(sourceChoice.rawValue, forKey: "website.sourceChoice")
+        return true
+    }
+
+    /// Compatibility entry point: restoring a folder never resolves bookmarks or reads files.
     func restoreFolder() async {
-        guard sourceChoice == .folder, source == nil, !terminating else { return }
+        guard sourceChoice == .folder, !terminating else { return }
+        if selectedFolderURL == nil, let path = defaults.string(forKey: "website.folderPath") {
+            selectedFolderURL = URL(fileURLWithPath: path)
+        }
+    }
+
+    func startFolderLoading() async {
+        guard sourceChoice == .folder, !loading, !publishing, !terminating else { return }
         var directory: URL?
         if let data = defaults.data(forKey: "website.folderBookmark") {
             var stale = false
             directory = try? URL(resolvingBookmarkData: data, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &stale)
         }
-        if directory == nil, let path = defaults.string(forKey: "website.folderPath") { directory = URL(fileURLWithPath: path) }
+        if directory == nil { directory = selectedFolderURL }
         guard let directory else { return }
+        if let folderAccess { folderAccess.stopAccessingSecurityScopedResource(); self.folderAccess = nil }
         if directory.startAccessingSecurityScopedResource() { folderAccess = directory }
-        await open(LocalFolderWebsiteSource(directory: directory))
+        selectedFolderURL = directory
+        await open(LocalFolderWebsiteSource(directory: directory), force: true)
     }
 
     func openGitHub(browser: GitHubBrowserModel) async {
@@ -133,15 +157,9 @@ final class WebsiteEditorModel: ObservableObject {
     func clearGitHubSelection() async {
         guard sourceChoice == .github else { return }
         sourceAuthorized = false
-        source = nil
         guard !publishing else { return }
-        generation += 1; loadTask?.cancel(); loadDeadlineTask?.cancel(); loadProgress = nil; loadStartedAt = nil; loadFailure = nil
-        let request = generation
-        source = nil; publication = nil; loading = false
-        do { try await preserveCurrentDraft() }
-        catch { self.error = error.localizedDescription }
-        guard request == generation else { return }
-        notice = "当前网站连接尚未就绪，文案与草稿已保留；核对账号、仓库与分支后可继续写回。"
+        guard await prepareForSelectionChange() else { source = nil; return }
+        notice = "已保留本机草稿。选择账号、仓库与分支后，点击“开始加载”继续。"
     }
 
     func open(_ newSource: any WebsiteProjectSource, force: Bool = false, restoreDraft: Bool = true) async {

@@ -1,4 +1,5 @@
 import XCTest
+import AppKit
 @testable import AgentShelfApp
 
 @MainActor
@@ -93,6 +94,73 @@ final class CaptureSessionTests: XCTestCase {
         }
         XCTAssertTrue(saved)
         XCTAssertEqual(writes, 1)
+    }
+
+    func testExplicitPasteRequestsEndScrollingEachTimeWithoutChangingAppendTarget() {
+        let session = CaptureSession(text: "原有正文\n", appendTo: "record-A")
+        let initialRevision = session.scrollToEndRevision
+        session.pasteAtEnd("第一段\n保留换行")
+        XCTAssertEqual(session.text, "原有正文\n\n第一段\n保留换行")
+        XCTAssertEqual(session.scrollToEndRevision, initialRevision + 1)
+        session.pasteAtEnd("第二段")
+        XCTAssertEqual(session.text, "原有正文\n\n第一段\n保留换行\n\n第二段")
+        XCTAssertEqual(session.scrollToEndRevision, initialRevision + 2)
+        XCTAssertEqual(session.appendTo, "record-A")
+        session.pasteAtEnd(" \n ")
+        XCTAssertEqual(session.scrollToEndRevision, initialRevision + 2, "Rejected paste must not move an unfinished editor")
+    }
+
+    func testClipboardCaptureOnlyRequestsScrollingWhenItFillsTheBody() {
+        let session = CaptureSession(text: "")
+        XCTAssertEqual(session.scrollToEndRevision, 0)
+        session.receiveClipboard("复制的中文\n😀")
+        XCTAssertEqual(session.text, "复制的中文\n😀")
+        XCTAssertEqual(session.scrollToEndRevision, 1)
+        session.receiveClipboard("另一段，需明确追加")
+        XCTAssertEqual(session.text, "复制的中文\n😀")
+        XCTAssertEqual(session.scrollToEndRevision, 1)
+    }
+
+    func testNativePastePreservesInsertionAndRevealsLongDocumentEnd() throws {
+        // A detached native editor and a unique pasteboard exercise AppKit paste
+        // decoding without opening a window or touching the user's clipboard.
+        let scrollView = NoteTextEditor.makeScrollView()
+        scrollView.frame = NSRect(x: 0, y: 0, width: 340, height: 140)
+        scrollView.tile()
+        let editor = try XCTUnwrap(scrollView.documentView as? NoteEditorTextView)
+        let original = (0..<180).map { "第\($0)段中文长问答，保留原来的顺序。" }.joined(separator: "\n")
+        editor.string = original
+        editor.setSelectedRange(NSRange(location: (original as NSString).length, length: 0))
+        editor.revealEnd()
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        XCTAssertEqual(scrollView.contentView.bounds.minY, 0, accuracy: 1)
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.setString("\n新粘贴的回答😀\n末尾仍可见", forType: .string)
+        XCTAssertTrue(editor.readSelection(from: pasteboard, type: .string))
+        XCTAssertEqual(editor.string, original + "\n新粘贴的回答😀\n末尾仍可见")
+        XCTAssertGreaterThan(scrollView.contentView.bounds.minY, 0, "The user must see pasted content below a long document")
+        try assertEndIsVisible(editor)
+
+        // Native paste replaces the selection instead of silently appending.
+        // Even an insertion near the top leaves the requested document end visible.
+        editor.setSelectedRange(NSRange(location: 0, length: 2))
+        pasteboard.setString("替换", forType: .string)
+        XCTAssertTrue(editor.readSelection(from: pasteboard, type: .string))
+        XCTAssertTrue(editor.string.hasPrefix("替换段中文"))
+        try assertEndIsVisible(editor)
+    }
+
+    private func assertEndIsVisible(_ editor: NoteEditorTextView, file: StaticString = #filePath, line: UInt = #line) throws {
+        let layout = try XCTUnwrap(editor.layoutManager, file: file, line: line)
+        let container = try XCTUnwrap(editor.textContainer, file: file, line: line)
+        let range = NSRange(location: (editor.string as NSString).length - 1, length: 1)
+        let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+        let endRect = layout.boundingRect(forGlyphRange: glyphs, in: container)
+            .offsetBy(dx: editor.textContainerInset.width, dy: editor.textContainerInset.height)
+        XCTAssertTrue(editor.visibleRect.intersects(endRect), "The last pasted line must be visible", file: file, line: line)
     }
 }
 

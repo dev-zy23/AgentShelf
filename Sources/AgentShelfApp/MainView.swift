@@ -53,7 +53,7 @@ struct MainView: View {
                     Image(systemName: "tray.full.fill").font(.title).foregroundStyle(.tint)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(ProductInfo.name).font(.headline)
-                        Text(model.section == .notes ? "收藏 Agent 的有用内容" : "在网页里直接改文字").font(.caption).foregroundStyle(.secondary)
+                        Text(model.section == .notes ? "收藏 Agent 的有用内容" : "在网页里直接改文字").font(.caption).foregroundStyle(.black)
                     }
                     Spacer()
                 }.padding(.horizontal, 18).padding(.vertical, 24)
@@ -64,11 +64,9 @@ struct MainView: View {
                 }.listStyle(.sidebar)
                 VStack(alignment: .leading, spacing: 10) {
                     if model.section == .notes {
-                        Label("问答仅保存在这台 Mac", systemImage: "internaldrive").font(.caption).foregroundStyle(.secondary)
-                        Text("复制内容 → ⌃⌥S 收藏").font(.caption).foregroundStyle(.secondary)
-                        if let warning = model.hotkeyMessage, warning.contains("失败") { Text(warning).font(.caption2).foregroundStyle(.orange) }
+                        Label("问答仅保存在这台 Mac", systemImage: "internaldrive").font(.caption).foregroundStyle(.black)
                     } else {
-                        Label("先保存草稿，再提交或交给 Agent", systemImage: "internaldrive").font(.caption).foregroundStyle(.secondary)
+                        Label("先保存草稿，再提交或交给 Agent", systemImage: "internaldrive").font(.caption).foregroundStyle(.black)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
             }
@@ -81,7 +79,7 @@ struct MainView: View {
                 if let note = model.current {
                     NoteDetailView(model: model, note: note, dirty: $dirty).id("\(note.id)-\(editorRevision)")
                 } else if model.noteLoading { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
-                else { ContentUnavailableView("留住值得再看的内容", systemImage: "text.book.closed", description: Text("复制 Agent 的回答、代码或网页文字，再点“粘贴收藏”。从中间目录选择收藏，在这里阅读和追加。")) }
+                else { NoteCollectionEmptyState(title: "留住值得再看的内容", message: "复制 Agent 的回答、代码或网页文字，再点“粘贴收藏”。从中间目录选择收藏，在这里阅读和追加。") }
             } else {
                 WebsiteCanvasView(editor: model.websiteEditor, browser: model.githubBrowser, isFullscreen: fullscreen.isPresented,
                     fullscreenTransitioning: fullscreen.isTransitioning || preparingFullscreen,
@@ -98,10 +96,7 @@ struct MainView: View {
             if section != .github, fullscreen.isPresented { fullscreen.exit() }
         }
         .task {
-            async let notes: Void = model.reloadNotes()
-            async let github: Void = model.githubBrowser.restore()
-            async let folder: Void = model.websiteEditor.restoreFolder()
-            _ = await (notes, github, folder)
+            await model.reloadNotes()
         }
         .onAppear {
             AppCoordinator.shared.discardMainDraft = { dirty = false; editorRevision += 1 }
@@ -152,7 +147,7 @@ struct MainView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("收藏目录").font(.headline)
-                    Text("\(model.notes.count) 条\(model.hasMore ? "+" : "")").font(.caption).foregroundStyle(.secondary)
+                    Text("\(model.notes.count) 条\(model.hasMore ? "+" : "")").font(.caption).foregroundStyle(.black)
                 }
                 Spacer()
                 Button { AppCoordinator.shared.showCapture(text: NSPasteboard.general.string(forType: .string) ?? "") } label: { Label("粘贴收藏", systemImage: "plus") }.buttonStyle(.borderedProminent)
@@ -161,41 +156,42 @@ struct MainView: View {
                     Button("从文件导入…", systemImage: "square.and.arrow.down") { model.importFile() }
                     Button("刷新目录", systemImage: "arrow.clockwise") { Task { await model.reloadNotes() } }
                     Divider()
-                    Button("复制所选给 Agent", systemImage: "doc.on.doc") { Task { await model.copySelected() } }.disabled(model.selectedIDs.isEmpty || dirty)
+                    Button("复制内容", systemImage: "doc.on.doc") { Task { await model.copySelected() } }.disabled(model.selectedIDs.isEmpty || dirty)
                     Button("导出所选 Markdown…", systemImage: "square.and.arrow.up") { Task { await model.exportSelected() } }.disabled(model.selectedIDs.isEmpty || dirty)
                 } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).frame(width: 20).help("目录操作")
             }.padding(16)
-            TextField("搜索收藏内容", text: $model.search).textFieldStyle(.roundedBorder).padding(.horizontal, 12)
+            BlackPlaceholderTextField("搜索收藏内容", text: $model.search).textFieldStyle(.roundedBorder).padding(.horizontal, 12)
             HStack(spacing: 5) {
                 if let notice = model.notice {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                     Text(notice).lineLimit(1)
-                } else { Text("按住 ⌘ 可多选收藏").foregroundStyle(.tertiary) }
+                } else { Text("按住 ⌘ 可多选收藏").foregroundStyle(.black) }
                 Spacer(minLength: 0)
-            }.font(.caption).foregroundStyle(.secondary).frame(height: 28).padding(.horizontal, 14)
+            }.font(.caption).foregroundStyle(.black).frame(height: 28).padding(.horizontal, 14)
             Divider()
             if model.notes.isEmpty {
-                ContentUnavailableView(model.search.isEmpty ? "收藏第一段内容" : "没有找到收藏", systemImage: "text.magnifyingglass", description: Text(model.search.isEmpty ? "在 Agent 中复制有用的内容，再点上方“粘贴收藏”。" : "试试正文中的关键词。"))
+                NoteCollectionEmptyState(title: model.search.isEmpty ? "收藏第一段内容" : "没有找到收藏", message: model.search.isEmpty ? "在 Agent 中复制有用的内容，再点上方“粘贴收藏”，或按 ⌘V。" : "试试正文中的关键词。")
                     .frame(maxHeight: .infinity)
             } else {
                 List(selection: selection) {
                     ForEach(model.notes) { note in
                         VStack(alignment: .leading, spacing: 8) {
                             Text(NoteTextPresentation.title(note.title)).font(.headline).lineLimit(1)
-                            Text(NoteTextPresentation.preview(note.preview)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            Text(NoteTextPresentation.preview(note.preview)).font(.caption).foregroundStyle(.black).lineLimit(2)
                             HStack {
                                 Text(note.updatedAt, format: .dateTime.month().day().hour().minute())
                                 Spacer()
                                 if note.followUpCount > 0 { Label("\(note.followUpCount)", systemImage: "bubble.left.and.bubble.right") }
-                            }.font(.caption2).foregroundStyle(.tertiary)
+                            }.font(.caption2).foregroundStyle(.black)
                         }.padding(.vertical, 7).tag(note.id)
                             .contextMenu {
                                 Button("复制内容", systemImage: "doc.on.doc") { Task { if let record = try? await model.store?.record(id: note.id) { model.copyContent(record) } } }
-                                Button("复制给 Agent") { Task { await model.copyContext(ids: [note.id]) } }
                                 Divider()
-                                Button("粘贴追加到这条收藏…", systemImage: "doc.badge.plus") { AppCoordinator.shared.showCapture(text: NSPasteboard.general.string(forType: .string) ?? "", appendTo: note.id) }
+                                Menu("粘贴") {
+                                    Button("新收藏…", systemImage: "plus") { AppCoordinator.shared.showCapture(text: NSPasteboard.general.string(forType: .string) ?? "") }
+                                    Button("追加到这条收藏…", systemImage: "doc.badge.plus") { AppCoordinator.shared.showCapture(text: NSPasteboard.general.string(forType: .string) ?? "", appendTo: note.id) }
+                                }
                                 Button("追加内容…", systemImage: "plus.bubble") { AppCoordinator.shared.showCapture(text: "", appendTo: note.id) }
-                                Button("粘贴为新收藏…", systemImage: "plus") { AppCoordinator.shared.showCapture(text: NSPasteboard.general.string(forType: .string) ?? "") }
                                 Divider()
                                 Button("导出 Markdown…") { Task { await model.export(ids: [note.id]) } }
                                 Button("删除收藏…", systemImage: "trash", role: .destructive) { deletingNoteID = note.id }
@@ -211,5 +207,18 @@ struct MainView: View {
             Button("刷新目录") { Task { await model.reloadNotes() } }
         }
         .navigationSplitViewColumnWidth(min: 290, ideal: 330, max: 450)
+    }
+}
+
+private struct NoteCollectionEmptyState: View {
+    let title: String
+    let message: String
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "text.book.closed").font(.system(size: 32))
+            Text(title).font(.title3.bold())
+            Text(message).font(.callout).multilineTextAlignment(.center)
+        }.foregroundStyle(.black).padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

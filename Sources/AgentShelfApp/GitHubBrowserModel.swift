@@ -41,9 +41,9 @@ final class GitHubBrowserModel: ObservableObject {
     @Published private(set) var installError: String?
     @Published private(set) var selectionIsReady = false
     @Published private(set) var selectionRevision = 0
-    @Published private(set) var startupRestoring = true
-    @Published private(set) var requestProgress: WebsiteLoadProgress? = WebsiteLoadProgress(stage: .checkingAccount, detail: "正在恢复上次的网站连接")
-    @Published private(set) var requestStartedAt: Date? = Date()
+    @Published private(set) var startupRestoring = false
+    @Published private(set) var requestProgress: WebsiteLoadProgress?
+    @Published private(set) var requestStartedAt: Date?
     let requestTimeout: TimeInterval = 20
 
     let service: GitHubService
@@ -62,6 +62,7 @@ final class GitHubBrowserModel: ObservableObject {
     private var installationGeneration = 0
     private var selectionGeneration = 0
     private var progressGeneration = 0
+    private var startupGeneration = 0
     private var startupTask: Task<Void, Never>?
     private var selectionTask: Task<Void, Never>?
     private var bindingTask: Task<Void, Never>?
@@ -82,6 +83,7 @@ final class GitHubBrowserModel: ObservableObject {
         self.authentication = authentication; self.openURL = openURL
         self.loadsCommitHistory = loadsCommitHistory
         self.installCLIAction = installCLIAction ?? { try await GitHubCLIInstaller().install() }
+        prepareSavedSelection()
     }
 
     var detailRequestID: String {
@@ -90,38 +92,70 @@ final class GitHubBrowserModel: ObservableObject {
 
     var phaseMessage: String? { requestProgress?.stage.title }
 
-    func restore() async {
-        guard !terminating else { return }
-        guard !restored else { return }
+    /// Restoring preferences is deliberately local: no gh process, cache or catalog read.
+    func restore() async { prepareSavedSelection() }
+
+    private func prepareSavedSelection() {
+        guard !restored, !terminating else { return }
+        restored = true
+        guard let data = defaults.data(forKey: bindingKey),
+              let binding = try? JSONDecoder().decode(GitHubBinding.self, from: data) else { return }
+        boundAccount = binding
+        if let selection = savedSelection(binding.id) {
+            selectedRepository = selection.repository
+            selectedBranch = selection.branch
+        }
+        connection = "已保存 @\(binding.login)，开始加载时核对连接"
+    }
+
+    /// Only a user's Start Loading action validates a saved selection for website loading.
+    /// Picker actions may fetch catalogs, but never open website contents themselves.
+    @discardableResult func startLoadingSelection() async -> Bool {
+        guard !terminating, !bindingLoading, !identityMismatch, let binding = boundAccount else { return false }
         if let startupTask {
-            // A replacement SwiftUI .task joins the cancelled attempt before retrying it.
+            let operation = startupGeneration
             await startupTask.value
-            if !Task.isCancelled, !restored { await restore() }
-            return
+            guard !Task.isCancelled, !terminating, operation == startupGeneration else { return false }
+            if selectionIsReady { return true }
+            return await startLoadingSelection()
         }
         startupRestoring = true
+        startupGeneration += 1
+        let operation = startupGeneration
+        selectionIsReady = false
         let generation = identityGeneration
-        let initialProgress = progressGeneration
+        let requestedRepository = selectedRepository
+        let requestedBranch = selectedBranch
         let task = Task<Void, Never> { [weak self] in
             guard let self else { return }
             defer {
-                if generation == identityGeneration {
-                    restored = !Task.isCancelled
+                if generation == identityGeneration, operation == startupGeneration {
                     startupRestoring = false
                     self.startupTask = nil
-                    endRequest(initialProgress)
                 }
             }
-            guard !Task.isCancelled, let data = defaults.data(forKey: bindingKey),
-                  let binding = try? JSONDecoder().decode(GitHubBinding.self, from: data) else { return }
-            boundAccount = binding
+            guard !Task.isCancelled else { return }
             connection = "正在核对 @\(binding.login) 的连接…"
             await restoreSavedCache(binding: binding, generation: generation)
             guard matches(binding, generation), !Task.isCancelled else { return }
-            await refreshRepositories()
+            await refreshRepositories(requireSelectedBranch: true)
+            guard matches(binding, generation), !Task.isCancelled else { return }
+            if let requestedRepository, let requestedBranch,
+               selectedRepository == requestedRepository, selectionIsReady, selectedBranch != requestedBranch {
+                selectionIsReady = false
+                branchError = "之前选择的分支已不存在，请选择分支后再开始加载。"
+            }
         }
         startupTask = task
         await wait(task)
+        return !Task.isCancelled && operation == startupGeneration && matches(binding, generation) && selectionIsReady
+    }
+
+    func cancelLoadingSelection() {
+        invalidateRequests(clearSelection: false)
+        if selectedBranch == nil, let binding = boundAccount, let saved = savedSelection(binding.id),
+           selectedRepository == saved.repository { selectedBranch = saved.branch }
+        connection = boundAccount.map { "已取消加载，保留 @\($0.login) 的来源选择" } ?? "已取消加载"
     }
 
     /// A button press explicitly adopts the existing gh identity or starts web authorization.
@@ -197,6 +231,7 @@ final class GitHubBrowserModel: ObservableObject {
 
     func cancelBinding() {
         identityGeneration += 1
+        startupGeneration += 1
         startupTask?.cancel(); startupTask = nil; startupRestoring = false
         bindingTask?.cancel(); bindingTask = nil
         bindingLoading = false; deviceCode = nil; deviceURL = nil
@@ -259,7 +294,7 @@ final class GitHubBrowserModel: ObservableObject {
         for task in pending { await task.value }
     }
 
-    func refreshRepositories() async {
+    func refreshRepositories(requireSelectedBranch: Bool = false) async {
         guard let binding = boundAccount, !identityMismatch, !bindingLoading, !terminating else { return }
         repositoriesTask?.cancel()
         branchesTask?.cancel(); selectionTask?.cancel(); commitsTask?.cancel(); detailTask?.cancel()
@@ -284,7 +319,7 @@ final class GitHubBrowserModel: ObservableObject {
                 connection = "已连接 @\(binding.login) · \(values.count) 个可访问仓库"
                 if let selection, choiceRevision == selectionGeneration,
                    values.contains(where: { $0.fullName == selection.repository }) {
-                    await chooseRepository(selection.repository, preferredBranch: selection.branch)
+                    await chooseRepository(selection.repository, preferredBranch: selection.branch, requirePreferredBranch: requireSelectedBranch)
                 } else if let selection, !values.contains(where: { $0.fullName == selection.repository }) {
                     clearRepositorySelection()
                     repositoryError = "之前选择的仓库不在当前账号的可访问列表中，请重新选择。"
@@ -306,7 +341,7 @@ final class GitHubBrowserModel: ObservableObject {
 
     func chooseRepository(_ fullName: String?) async { await chooseRepository(fullName, preferredBranch: nil) }
 
-    private func chooseRepository(_ fullName: String?, preferredBranch: String?) async {
+    private func chooseRepository(_ fullName: String?, preferredBranch: String?, requirePreferredBranch: Bool = false) async {
         guard let binding = boundAccount, !identityMismatch, !repositoriesLoading, !terminating else { return }
         branchesTask?.cancel(); selectionTask?.cancel(); commitsTask?.cancel(); detailTask?.cancel()
         branchGeneration += 1; commitGeneration += 1; detailGeneration += 1; selectionGeneration += 1
@@ -331,6 +366,11 @@ final class GitHubBrowserModel: ObservableObject {
                 try Task.checkCancellation()
                 guard matches(binding, generation), selectedRepository == fullName, revision == branchGeneration else { return }
                 branches = values; branchesLoading = false
+                if requirePreferredBranch, let preferred, !values.contains(where: { $0.name == preferred }) {
+                    branchError = "之前选择的分支已不存在，请选择分支后再开始加载。"
+                    endRequest(progress)
+                    return
+                }
                 let selected = values.first(where: { $0.name == preferred })?.name
                     ?? values.first(where: { $0.name == repository.defaultBranch })?.name ?? values.first?.name
                 if let selected {
@@ -484,6 +524,7 @@ final class GitHubBrowserModel: ObservableObject {
     }
 
     private func invalidateRequests(clearSelection: Bool) {
+        startupGeneration += 1
         startupTask?.cancel(); startupTask = nil; startupRestoring = false
         bindingTask?.cancel(); repositoriesTask?.cancel(); branchesTask?.cancel(); selectionTask?.cancel(); commitsTask?.cancel(); detailTask?.cancel()
         repositoryGeneration += 1; branchGeneration += 1; commitGeneration += 1; detailGeneration += 1; selectionGeneration += 1

@@ -1,11 +1,11 @@
 import AppKit
 import SwiftUI
-import Carbon
 
 @MainActor
 final class AppCoordinator: NSObject, NSWindowDelegate {
     static let shared = AppCoordinator()
     weak var model: AppModel?
+    weak var mainWindow: NSWindow?
     var openMain: (() -> Void)?
     private var panel: NSPanel?
     private var captureSession: CaptureSession?
@@ -16,6 +16,7 @@ final class AppCoordinator: NSObject, NSWindowDelegate {
     private var mainGuard: MainWindowDelegate?
 
     func protectMainWindow(_ window: NSWindow, fullscreen: WebsiteFullscreenController) {
+        mainWindow = window
         fullscreen.attach(window)
         if let existing = window.delegate as? MainWindowDelegate {
             existing.fullscreen = fullscreen
@@ -117,20 +118,9 @@ final class AppCoordinator: NSObject, NSWindowDelegate {
 
 @MainActor
 final class ShelfAppDelegate: NSObject, NSApplicationDelegate {
-    private var hotkey: EventHotKeyRef?
-    private var handler: EventHandlerRef?
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
-        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-            Task { @MainActor in AppCoordinator.shared.captureClipboard() }
-            return noErr
-        }, 1, &eventType, nil, &handler)
-        let identifier = EventHotKeyID(signature: OSType(0x41534846), id: 1)
-        let result = RegisterEventHotKey(UInt32(kVK_ANSI_S), UInt32(controlKey | optionKey), identifier, GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &hotkey)
-        AppCoordinator.shared.model?.hotkeyMessage = result == noErr ? "全局快捷键 ⌃⌥S 已就绪" : "快捷键 ⌃⌥S 注册失败（\(result)），请使用菜单栏保存。"
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -152,11 +142,6 @@ final class ShelfAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         AppCoordinator.shared.openMain?()
         return true
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        if let hotkey { UnregisterEventHotKey(hotkey) }
-        if let handler { RemoveEventHandler(handler) }
     }
 
     @objc func saveSelection(_ pasteboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString>) {

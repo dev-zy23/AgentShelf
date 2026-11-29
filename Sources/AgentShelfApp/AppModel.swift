@@ -33,8 +33,8 @@ final class AppModel: ObservableObject {
     }
     @Published var hotkeyMessage: String?
     let store: NoteStore?
-    let githubBrowser = GitHubBrowserModel()
-    let websiteEditor = WebsiteEditorModel()
+    let githubBrowser: GitHubBrowserModel
+    let websiteEditor: WebsiteEditorModel
     var notesHaveUnsavedChanges = false
     private var noticeTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
@@ -43,7 +43,9 @@ final class AppModel: ObservableObject {
     private let pageSize = 200
     private var listLoading = false
 
-    init(store: NoteStore? = nil) {
+    init(store: NoteStore? = nil, browser: GitHubBrowserModel? = nil, editor: WebsiteEditorModel? = nil) {
+        self.githubBrowser = browser ?? GitHubBrowserModel()
+        self.websiteEditor = editor ?? WebsiteEditorModel()
         if let store { self.store = store }
         else {
             do { self.store = try NoteStore() }
@@ -152,8 +154,11 @@ final class AppModel: ObservableObject {
     }
 
     func copyContent(_ record: NoteRecord) {
-        let parts = [record.body] + record.followUps.map(\.body)
-        copyText(parts.joined(separator: "\n\n"), notice: "已复制全部内容")
+        copyText(Self.textContent(record), notice: "已复制全部内容")
+    }
+
+    static func textContent(_ record: NoteRecord) -> String {
+        ([record.body] + record.followUps.map(\.body)).joined(separator: "\n\n")
     }
 
     func copyText(_ text: String, notice: String = "已复制原文") {
@@ -171,13 +176,11 @@ final class AppModel: ObservableObject {
     }
 
     func copySelected() async {
-        await copyContext(ids: selectedIDs)
-    }
-
-    func copyContext(ids: Set<String>) async {
         do {
-            let text = try await markdown(ids: ids)
-            copyText(text, notice: "已复制 \(ids.count) 条收藏，可粘贴给 Agent")
+            guard let store, !selectedIDs.isEmpty else { throw AppFailure.noSelection }
+            var records: [NoteRecord] = []
+            for id in selectedIDs.sorted() { records.append(try await store.record(id: id)) }
+            copyText(records.map(Self.textContent).joined(separator: "\n\n---\n\n"), notice: "已复制 \(records.count) 条收藏")
         } catch { errorMessage = error.localizedDescription }
     }
 

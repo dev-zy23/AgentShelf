@@ -34,6 +34,62 @@ final class WebsiteEditorModelTests: XCTestCase {
         XCTFail("Timed out waiting for model operation")
     }
 
+    func testFolderCandidatesAndSourceSwitchesNeverReadTheWebsite() async throws {
+        let (directory, store, _) = try setup()
+        let suite = "WebsiteManualStartTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let missingFolder = directory.appendingPathComponent("not-opened-yet")
+        defaults.set("folder", forKey: "website.sourceChoice")
+        defaults.set(missingFolder.path, forKey: "website.folderPath")
+        let model = WebsiteEditorModel(drafts: store, defaults: defaults)
+        XCTAssertEqual(model.selectedFolderURL, missingFolder)
+        XCTAssertTrue(model.canStartFolderLoading)
+        await model.restoreFolder()
+        await model.chooseSource(.github)
+        await model.chooseSource(.folder)
+        XCTAssertNil(model.snapshot)
+        XCTAssertNil(model.preview)
+        XCTAssertNil(model.location)
+        XCTAssertNil(model.error)
+        XCTAssertNil(model.loadFailure, "A missing candidate path must not fail before Start Loading")
+        XCTAssertFalse(model.loading)
+        await model.startFolderLoading()
+        XCTAssertNotNil(model.loadFailure, "Only an explicit start should attempt to read the missing path")
+    }
+
+    func testSelectingFolderWaitsForStartAndChangingSelectionPreservesDraft() async throws {
+        let (directory, store, model) = try setup()
+        let project = directory.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let contentURL = project.appendingPathComponent("content.json")
+        try content.write(to: contentURL, atomically: true, encoding: .utf8)
+        try "<html><head></head><body><!-- ZYAI_SITE_CONTENT --></body></html>"
+            .write(to: project.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+        let selected = await model.selectFolder(project)
+        XCTAssertTrue(selected)
+        XCTAssertNil(model.preview)
+        XCTAssertNil(model.document)
+        XCTAssertNil(model.location)
+        let changedBeforeStart = try encoded("选择后、开始前更新的正式文案")
+        try changedBeforeStart.write(to: contentURL, atomically: true, encoding: .utf8)
+        await model.startFolderLoading()
+        XCTAssertEqual(model.document?.value(for: "/pages/home/title"), "选择后、开始前更新的正式文案")
+        let openedLocation = try XCTUnwrap(model.location)
+        try edit(model, title: "应保留的未提交草稿")
+        let newSelection = await model.selectFolder(directory.appendingPathComponent("different-project"))
+        XCTAssertTrue(newSelection)
+        XCTAssertNil(model.preview, "A previous website must not be presented as the new selection")
+        XCTAssertNil(model.document)
+        XCTAssertNil(model.location)
+        XCTAssertNil(model.loadFailure)
+        XCTAssertFalse(model.canSubmit)
+        let summaries = try await store.list()
+        let saved = try await store.draft(id: try XCTUnwrap(summaries.first(where: { $0.location == openedLocation })?.id))
+        XCTAssertTrue(saved.content.contains("应保留的未提交草稿"))
+        XCTAssertEqual(try String(contentsOf: contentURL, encoding: .utf8), changedBeforeStart)
+    }
+
     func testInlineEditingPreservesRenderAndSavesCurrentDraft() async throws {
         let (directory, _, model) = try setup()
         let source = MockWebsiteSource(directory: directory, content: content)

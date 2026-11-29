@@ -18,19 +18,19 @@ struct WebsiteLoadStatusView: View {
             if let fraction = progress.fractionCompleted {
                 ProgressView(value: fraction).progressViewStyle(.linear)
                 Text("已完成 \(progress.completed ?? 0) / \(progress.total ?? 0) 项资源")
-                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    .font(.caption).monospacedDigit().foregroundStyle(.black)
             } else {
                 ProgressView().progressViewStyle(.linear)
             }
-            if let detail = progress.detail { Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled) }
+            if let detail = progress.detail { Text(detail).font(.caption2).foregroundStyle(.black).lineLimit(2).textSelection(.enabled) }
             TimelineView(.periodic(from: .now, by: 1)) { timeline in
                 let elapsed = max(0, Int(timeline.date.timeIntervalSince(startedAt ?? timeline.date)))
                 Text("已等待 \(elapsed) 秒 · 本次最长 \(Int(timeout)) 秒")
-                    .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                    .font(.caption2).monospacedDigit().foregroundStyle(.black)
             }
             if !compact {
                 Text("正在等待实际加载结果。超过时限会停止并提示原因，可重试。")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.black)
             }
         }
         .padding(compact ? 12 : 24)
@@ -48,7 +48,7 @@ struct WebsiteLoadFailureView: View {
         VStack(spacing: 14) {
             Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
             Text(title).font(.headline)
-            Text(message).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).textSelection(.enabled)
+            Text(message).font(.callout).foregroundStyle(.black).multilineTextAlignment(.center).textSelection(.enabled)
             Button("重试", action: retry).buttonStyle(.borderedProminent)
         }.padding(28).frame(maxWidth: 460)
     }

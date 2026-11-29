@@ -130,23 +130,83 @@ final class GitHubBrowserModelTests: XCTestCase {
         await fixture.model.chooseBranch("feature/中文")
     }
 
-    func testWebsiteStartupOnlyPublishesReadySelectionAfterCatalogValidation() async throws {
+    func testSavedAccountAndSelectionRestoreLocallyWithoutAnyRequest() async throws {
+        let fixture = try fixture(loadsCommitHistory: false)
+        await saveNondefaultSelection(fixture)
+        let requests = fixture.directory.appendingPathComponent("requests.txt")
+        try Data().write(to: requests)
+        let model = restoredModel(fixture)
+        await model.restore()
+        await Task.yield()
+        XCTAssertEqual(model.boundAccount?.id, 1)
+        XCTAssertEqual(model.selectedRepository, "test/one")
+        XCTAssertEqual(model.selectedBranch, "feature/中文")
+        XCTAssertFalse(model.selectionIsReady, "Remembered values are candidates, not verified permissions")
+        XCTAssertFalse(model.startupRestoring)
+        XCTAssertTrue(model.repositories.isEmpty)
+        XCTAssertTrue(model.branches.isEmpty)
+        XCTAssertNil(model.snapshot)
+        XCTAssertNil(model.requestProgress)
+        XCTAssertNil(model.requestStartedAt)
+        XCTAssertEqual(try Data(contentsOf: requests), Data(), "Launch and restore must not spawn gh")
+    }
+
+    func testManualStartDoesNotSilentlyReplaceRemovedBranchOrItsSavedPreference() async throws {
+        let fixture = try fixture(loadsCommitHistory: false)
+        await saveNondefaultSelection(fixture)
+        let saved = fixture.defaults.data(forKey: "github.selection.v1.1")
+        try JSONSerialization.data(withJSONObject: [["name": "main", "protected": true]])
+            .write(to: fixture.directory.appendingPathComponent("one-branches.json"))
+        let model = restoredModel(fixture)
+        let started = await model.startLoadingSelection()
+        XCTAssertFalse(started)
+        XCTAssertFalse(model.selectionIsReady)
+        XCTAssertNotNil(model.branchError)
+        XCTAssertNil(model.selectedBranch)
+        XCTAssertEqual(fixture.defaults.data(forKey: "github.selection.v1.1"), saved)
+        await model.chooseBranch("main")
+        XCTAssertTrue(model.selectionIsReady)
+        XCTAssertEqual(model.selectedBranch, "main")
+    }
+
+    func testCancelManualCatalogLoadingSettlesWithoutErrorAndCanStartAgain() async throws {
+        let fixture = try fixture(loadsCommitHistory: false)
+        await saveNondefaultSelection(fixture)
+        FileManager.default.createFile(atPath: fixture.directory.appendingPathComponent("delay-repos").path, contents: Data())
+        let model = restoredModel(fixture)
+        let loading = Task { await model.startLoadingSelection() }
+        try await waitFor { FileManager.default.fileExists(atPath: fixture.directory.appendingPathComponent("repos-started").path) }
+        model.cancelLoadingSelection()
+        let started = await loading.value
+        XCTAssertFalse(started)
+        XCTAssertFalse(model.startupRestoring)
+        XCTAssertFalse(model.selectionIsReady)
+        XCTAssertNil(model.repositoryError)
+        XCTAssertNil(model.branchError)
+        XCTAssertNil(model.requestProgress)
+        try FileManager.default.removeItem(at: fixture.directory.appendingPathComponent("delay-repos"))
+        let restarted = await model.startLoadingSelection()
+        XCTAssertTrue(restarted)
+        XCTAssertEqual(model.selectedBranch, "feature/中文")
+    }
+
+    func testManualStartOnlyPublishesReadySelectionAfterCatalogValidation() async throws {
         let fixture = try fixture(loadsCommitHistory: false)
         await saveNondefaultSelection(fixture)
         FileManager.default.createFile(atPath: fixture.directory.appendingPathComponent("delay-repos").path, contents: Data())
         FileManager.default.createFile(atPath: fixture.directory.appendingPathComponent("delay-one").path, contents: Data())
         let model = restoredModel(fixture)
-        XCTAssertTrue(model.startupRestoring, "The initial frame must show restoration before SwiftUI starts its task")
+        XCTAssertFalse(model.startupRestoring, "Saved preferences must never start loading automatically")
         XCTAssertFalse(model.selectionIsReady)
-        XCTAssertNil(model.selectedRepository)
-        XCTAssertNil(model.selectedBranch)
-        XCTAssertNotNil(model.requestProgress)
-        let task = Task { await model.restore() }
+        XCTAssertEqual(model.selectedRepository, "test/one")
+        XCTAssertEqual(model.selectedBranch, "feature/中文")
+        XCTAssertNil(model.requestProgress)
+        let task = Task { await model.startLoadingSelection() }
         try await waitFor { FileManager.default.fileExists(atPath: fixture.directory.appendingPathComponent("repos-started").path) }
         XCTAssertTrue(model.startupRestoring)
         XCTAssertFalse(model.selectionIsReady)
-        XCTAssertNil(model.selectedRepository)
-        XCTAssertNil(model.selectedBranch)
+        XCTAssertEqual(model.selectedRepository, "test/one")
+        XCTAssertEqual(model.selectedBranch, "feature/中文")
         XCTAssertEqual(model.requestProgress?.stage, .loadingRepositories)
         XCTAssertNotNil(model.requestStartedAt)
         try await waitFor { FileManager.default.fileExists(atPath: fixture.directory.appendingPathComponent("one-started").path) }
@@ -154,7 +214,7 @@ final class GitHubBrowserModelTests: XCTestCase {
         XCTAssertEqual(model.selectedRepository, "test/one")
         XCTAssertNil(model.selectedBranch)
         XCTAssertEqual(model.requestProgress?.stage, .loadingBranches)
-        await task.value
+        _ = await task.value
         XCTAssertFalse(model.startupRestoring)
         XCTAssertTrue(model.selectionIsReady)
         XCTAssertEqual(model.selectionRevision, 1)
@@ -166,7 +226,7 @@ final class GitHubBrowserModelTests: XCTestCase {
         XCTAssertFalse(requests.contains("/commits"))
     }
 
-    func testStartupRecoversFromTransientBranchFailureWithoutRebinding() async throws {
+    func testManualStartRecoversFromTransientBranchFailureWithoutRebinding() async throws {
         let fixture = try fixture(loadsCommitHistory: false)
         await saveNondefaultSelection(fixture)
         let savedBinding = fixture.defaults.data(forKey: "github.binding.v1")
@@ -176,7 +236,7 @@ final class GitHubBrowserModelTests: XCTestCase {
         try Data().write(to: fixture.directory.appendingPathComponent("transient-branch-error"))
 
         let model = restoredModel(fixture)
-        await model.restore()
+        await model.startLoadingSelection()
 
         XCTAssertTrue(model.selectionIsReady)
         XCTAssertEqual(model.selectedRepository, "test/one")
@@ -197,19 +257,19 @@ final class GitHubBrowserModelTests: XCTestCase {
         XCTAssertFalse(requests.contains { $0.contains("/commits") })
     }
 
-    func testCancelledStartupIsJoinedAndRetriedByReplacementRestoreTask() async throws {
+    func testCancelledManualStartCanBeJoinedAndRetriedExplicitly() async throws {
         let fixture = try fixture(loadsCommitHistory: false)
         await saveNondefaultSelection(fixture)
         let saved = try XCTUnwrap(fixture.defaults.data(forKey: "github.selection.v1.1"))
         FileManager.default.createFile(atPath: fixture.directory.appendingPathComponent("delay-repos").path, contents: Data())
         let model = restoredModel(fixture)
-        let first = Task { await model.restore() }
+        let first = Task { await model.startLoadingSelection() }
         try await waitFor { FileManager.default.fileExists(atPath: fixture.directory.appendingPathComponent("repos-started").path) }
         first.cancel()
         try FileManager.default.removeItem(at: fixture.directory.appendingPathComponent("delay-repos"))
-        let replacement = Task { await model.restore() }
-        await first.value
-        await replacement.value
+        let replacement = Task { await model.startLoadingSelection() }
+        _ = await first.value
+        _ = await replacement.value
         XCTAssertTrue(model.selectionIsReady)
         XCTAssertEqual(model.selectedBranch, "feature/中文")
         XCTAssertFalse(model.startupRestoring)
@@ -239,13 +299,13 @@ final class GitHubBrowserModelTests: XCTestCase {
         XCTAssertNil(fixture.model.branchError)
     }
 
-    func testRemovedStartupRepositoryNeverBecomesReady() async throws {
+    func testRemovedRepositoryNeverBecomesReadyOnManualStart() async throws {
         let fixture = try fixture(loadsCommitHistory: false)
         await saveNondefaultSelection(fixture)
         try JSONSerialization.data(withJSONObject: [repository("two", id: 2, branch: "develop")])
             .write(to: fixture.directory.appendingPathComponent("repos.json"))
         let model = restoredModel(fixture)
-        await model.restore()
+        await model.startLoadingSelection()
         XCTAssertFalse(model.selectionIsReady)
         XCTAssertEqual(model.selectionRevision, 0)
         XCTAssertNil(model.selectedRepository)
@@ -267,14 +327,14 @@ final class GitHubBrowserModelTests: XCTestCase {
         XCTAssertNotNil(fixture.model.bindingError)
     }
 
-    func testStartupCatalogTimeoutLeavesExplicitErrorAndStopsProgress() async throws {
+    func testManualCatalogTimeoutLeavesExplicitErrorAndStopsProgress() async throws {
         let fixture = try fixture(loadsCommitHistory: false)
         await saveNondefaultSelection(fixture)
         FileManager.default.createFile(atPath: fixture.directory.appendingPathComponent("delay-repos").path, contents: Data())
         let service = GitHubService(cacheDirectory: fixture.directory, executableURL: fixture.executable, timeout: 0.1)
         let model = restoredModel(fixture, service: service)
         let start = Date()
-        await model.restore()
+        await model.startLoadingSelection()
         XCTAssertLessThan(Date().timeIntervalSince(start), 1.5)
         XCTAssertFalse(model.startupRestoring)
         XCTAssertFalse(model.repositoriesLoading)
@@ -287,7 +347,7 @@ final class GitHubBrowserModelTests: XCTestCase {
     func testNoSavedBindingSettlesInitialRestoreWithoutNetworkOrSelection() async throws {
         let fixture = try fixture(loadsCommitHistory: false)
         let model = restoredModel(fixture)
-        XCTAssertTrue(model.startupRestoring)
+        XCTAssertFalse(model.startupRestoring)
         await model.restore()
         XCTAssertFalse(model.startupRestoring)
         XCTAssertNil(model.requestProgress)
@@ -298,7 +358,7 @@ final class GitHubBrowserModelTests: XCTestCase {
 
     func testExplicitBindingPermissionRepositoryBranchAndCommitFlow() async throws {
         let fixture = try fixture()
-        await fixture.model.restore()
+        await fixture.model.startLoadingSelection()
         XCTAssertNil(fixture.model.boundAccount, "First launch must not adopt a gh identity silently")
         await fixture.model.bindAccount()
         XCTAssertEqual(fixture.model.boundAccount?.id, 1)
@@ -412,13 +472,13 @@ final class GitHubBrowserModelTests: XCTestCase {
         XCTAssertEqual(originalAccount?.commits, original.commits)
     }
 
-    func testOfflineRestoreOnlyShowsPreviouslyBoundAccountCache() async throws {
+    func testExplicitOfflineStartOnlyShowsPreviouslyBoundAccountCache() async throws {
         let fixture = try fixture()
         await fixture.model.bindAccount()
         await fixture.model.chooseRepository("test/one")
         FileManager.default.createFile(atPath: fixture.directory.appendingPathComponent("offline").path, contents: Data())
         let restored = GitHubBrowserModel(service: fixture.service, defaults: fixture.defaults, openURL: { _ in XCTFail("Restore must not authorize automatically") }, loadsCommitHistory: true)
-        await restored.restore()
+        await restored.startLoadingSelection()
         XCTAssertEqual(restored.boundAccount?.id, 1)
         XCTAssertEqual(restored.snapshot?.repository, "test/one")
         XCTAssertTrue(restored.showingCached)

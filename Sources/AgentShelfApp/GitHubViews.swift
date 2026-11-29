@@ -2,6 +2,33 @@ import SwiftUI
 import AgentShelfGitHub
 import AgentShelfWebsite
 
+@MainActor
+private enum WebsiteSourceActions {
+    static func canStart(browser: GitHubBrowserModel, editor: WebsiteEditorModel) -> Bool {
+        guard !editor.loading, !editor.publishing else { return false }
+        if editor.sourceChoice == .folder { return editor.canStartFolderLoading }
+        guard !browser.startupRestoring, !browser.repositoriesLoading, !browser.branchesLoading,
+              !browser.bindingLoading else { return false }
+        return browser.boundAccount != nil && !browser.identityMismatch && browser.selectedRepository != nil && browser.selectedBranch != nil
+    }
+
+    static func start(browser: GitHubBrowserModel, editor: WebsiteEditorModel) async {
+        guard canStart(browser: browser, editor: editor) else { return }
+        if editor.sourceChoice == .github {
+            guard await editor.prepareForSelectionChange(), await browser.startLoadingSelection() else { return }
+            await editor.openGitHub(browser: browser)
+        } else { await editor.startFolderLoading() }
+    }
+
+    static func hasOpenedSelection(browser: GitHubBrowserModel, editor: WebsiteEditorModel) -> Bool {
+        guard editor.preview != nil, let location = editor.location else { return false }
+        if editor.sourceChoice == .folder { return location.kind == .folder }
+        return location.kind == .github && !browser.identityMismatch && location.accountID == browser.boundAccount?.id
+            && location.repository == browser.selectedRepository && location.branch == browser.selectedBranch
+    }
+
+}
+
 struct WebsiteSourceView: View {
     @ObservedObject var browser: GitHubBrowserModel
     @ObservedObject var editor: WebsiteEditorModel
@@ -15,60 +42,61 @@ struct WebsiteSourceView: View {
     }
 
     private var catalogError: String? { browser.repositoryError ?? browser.branchError ?? browser.bindingError }
-    private var invalidCatalogSelection: Bool { !catalogLoading && !browser.selectionIsReady && catalogError != nil }
-    private var pendingOpen: Bool {
-        editor.sourceChoice == .github && browser.selectionIsReady && editor.location == nil && editor.loadFailure == nil
-    }
 
     private func retryCatalog() {
         Task {
             if browser.identityMismatch { await browser.bindAccount() }
             else if browser.branchError != nil, let repository = browser.selectedRepository {
-                guard await editor.preserveForSourceChange() else { return }
+                guard await editor.prepareForSelectionChange() else { return }
                 await browser.chooseRepository(repository)
             } else { await browser.refreshRepositories() }
         }
-    }
-
-    private var contextID: String {
-        "\(editor.sourceChoice.rawValue)|\(browser.boundAccount?.id ?? 0)|\(browser.selectionIsReady)|\(browser.selectionRevision)|\(browser.identityMismatch)|\(invalidCatalogSelection)"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("打开网站项目").font(.headline)
-                Picker("网站来源", selection: Binding(get: { editor.sourceChoice }, set: { choice in Task { await editor.chooseSource(choice) } })) {
+                Picker("网站来源", selection: Binding(get: { editor.sourceChoice }, set: { choice in
+                    if choice != editor.sourceChoice, editor.sourceChoice == .github, catalogLoading { browser.cancelLoadingSelection() }
+                    Task { await editor.chooseSource(choice) }
+                })) {
                     ForEach(WebsiteSourceChoice.allCases) { Text($0.label).tag($0) }
                 }.pickerStyle(.segmented).labelsHidden().disabled(editor.publishing)
                 if editor.sourceChoice == .github { accountControls }
                 else {
-                    Button { editor.openFolder() } label: { Label(editor.location?.kind == .folder ? "选择其他文件夹…" : "打开网站文件夹…", systemImage: "folder") }.disabled(editor.publishing)
-                    if editor.location?.kind == .folder { Text(editor.location?.displayName ?? "").font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
-                    Text("与仓库使用同一套网页编辑。直接打开网站项目或 public 目录。").font(.caption).foregroundStyle(.secondary)
+                    Button { editor.openFolder() } label: { Label(editor.canStartFolderLoading ? "选择其他文件夹…" : "选择网站文件夹…", systemImage: "folder") }.disabled(editor.publishing || editor.loading)
+                    if let name = editor.folderDisplayName { Text(name).font(.caption).foregroundStyle(.black).textSelection(.enabled) }
+                    Text("选择网站项目或 public 目录，再点“开始加载”。选择文件夹不会读取网站。").font(.caption).foregroundStyle(.black)
+                }
+                if !WebsiteSourceActions.hasOpenedSelection(browser: browser, editor: editor) {
+                    Button("开始加载", systemImage: "play.fill") {
+                        Task { await WebsiteSourceActions.start(browser: browser, editor: editor) }
+                    }.buttonStyle(.borderedProminent)
+                        .disabled(!WebsiteSourceActions.canStart(browser: browser, editor: editor))
                 }
             }.padding(16)
             Divider()
             if catalogLoading {
                 WebsiteLoadStatusView(progress: browser.requestProgress ?? WebsiteLoadProgress(stage: .checkingAccount),
-                    startedAt: browser.requestStartedAt, timeout: browser.requestTimeout)
+                    startedAt: browser.requestStartedAt, timeout: browser.requestTimeout, cancel: browser.cancelLoadingSelection)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if (editor.loading || pendingOpen), editor.pages.isEmpty {
+            } else if editor.loading, editor.pages.isEmpty {
                 WebsiteLoadStatusView(progress: editor.loadProgress ?? WebsiteLoadProgress(stage: .readingContent),
                     startedAt: editor.loadStartedAt, timeout: editor.loadTimeout, cancel: editor.cancelLoading)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if !editor.pages.isEmpty {
+            } else if !editor.pages.isEmpty, WebsiteSourceActions.hasOpenedSelection(browser: browser, editor: editor) {
                 if editor.loading {
                     WebsiteLoadStatusView(progress: editor.loadProgress ?? WebsiteLoadProgress(stage: .readingContent),
                         startedAt: editor.loadStartedAt, timeout: editor.loadTimeout, compact: true, cancel: editor.cancelLoading)
                 }
-                HStack { Text("网站页面").font(.caption.bold()).foregroundStyle(.secondary); Spacer(); Text("\(editor.pages.count) 页").font(.caption2).foregroundStyle(.tertiary) }.padding(14)
+                HStack { Text("网站页面").font(.caption.bold()).foregroundStyle(.black); Spacer(); Text("\(editor.pages.count) 页").font(.caption2).foregroundStyle(.black) }.padding(14)
                 List(selection: Binding<String?>(get: { editor.selectedPageID }, set: { if let page = $0 { Task { await editor.selectPage(page) } } })) {
                     ForEach(editor.pages) { page in Label(page.label, systemImage: page.id == "home" ? "house" : "doc.text").padding(.vertical, 5).tag(page.id) }
                 }.listStyle(.inset)
                 VStack(alignment: .leading, spacing: 7) {
                     Label("在右侧网页里直接改文字", systemImage: "cursorarrow.and.square.on.square.dashed")
-                    Text("保存草稿后，可以告诉 Agent：改好了，帮我提交。").foregroundStyle(.secondary)
+                    Text("保存草稿后，可以告诉 Agent：改好了，帮我提交。").foregroundStyle(.black)
                 }.font(.caption).padding(16)
             } else if let message = catalogError, editor.sourceChoice == .github {
                 WebsiteLoadFailureView(title: "GitHub 未能加载", message: message, retry: retryCatalog)
@@ -77,14 +105,13 @@ struct WebsiteSourceView: View {
                 WebsiteLoadFailureView(title: "网站未能加载", message: message) { Task { await editor.retryLoading() } }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ContentUnavailableView("选择你的网站", systemImage: "globe", description: Text(editor.sourceChoice == .github ? "绑定账号，选择网站代码所在的仓库与分支。" : "打开已下载到电脑上的网站文件夹。"))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .navigationSplitViewColumnWidth(min: 270, ideal: 305, max: 400)
         .sheet(isPresented: $choosingRepository) { WebsiteRepositoryChooser(browser: browser, editor: editor) }
         .confirmationDialog("解除本机 GitHub 账号绑定？", isPresented: $unbinding, titleVisibility: .visible) {
-            Button("解除绑定", role: .destructive) { Task { guard await editor.preserveForSourceChange() else { return }; browser.unbind(); await editor.clearGitHubSelection() } }
+            Button("解除绑定", role: .destructive) { Task { guard await editor.prepareForSelectionChange() else { return }; browser.unbind(); await editor.clearGitHubSelection() } }
         } message: { Text("网站草稿和问答记录会保留，不会注销 gh。") }
         .confirmationDialog("未安装 GitHub CLI，是否自动安装？", isPresented: $browser.installPrompt, titleVisibility: .visible) {
             Button("安装") { Task { await browser.installCLI() } }
@@ -94,14 +121,8 @@ struct WebsiteSourceView: View {
             Button("立即绑定") { Task { await browser.bindAccount() } }
             Button("稍后", role: .cancel) {}
         }
-        .task(id: contextID) {
-            guard editor.sourceChoice == .github else { return }
-            if browser.selectionIsReady, !browser.identityMismatch {
-                await editor.openGitHub(browser: browser)
-            } else if !catalogLoading, editor.location?.kind == .github,
-                      browser.identityMismatch || browser.boundAccount == nil || catalogError != nil {
-                await editor.clearGitHubSelection()
-            }
+        .onChange(of: browser.identityMismatch) { _, mismatch in
+            if mismatch, editor.sourceChoice == .github { Task { await editor.clearGitHubSelection() } }
         }
         .onChange(of: browser.repositoryError) { _, value in
             if let value, editor.sourceChoice == .github { catalogFailureMessage = "读取仓库失败：\n\(value)"; showingCatalogFailure = true }
@@ -127,13 +148,13 @@ struct WebsiteSourceView: View {
                 Spacer()
                 if browser.boundAccount != nil, !browser.bindingLoading {
                     Menu {
-                        Button("刷新仓库权限") { Task { await browser.refreshRepositories() } }
-                        Button("重新授权或更换账号…") { Task { guard await editor.preserveForSourceChange() else { return }; await browser.bindAccount(forceAuthorization: true) } }
+                        Button("刷新仓库权限") { Task { guard await editor.prepareForSelectionChange() else { return }; await browser.refreshRepositories() } }
+                        Button("重新授权或更换账号…") { Task { guard await editor.prepareForSelectionChange() else { return }; await browser.bindAccount(forceAuthorization: true) } }
                         Button("解除本机绑定", role: .destructive) { unbinding = true }
                     } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).frame(width: 24)
                 }
             }
-            Text(browser.connection).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            Text(browser.connection).font(.caption).foregroundStyle(.black).textSelection(.enabled)
             if browser.installingCLI {
                 ProgressView("正在安装 GitHub CLI…").controlSize(.small)
                 Button("取消安装") { browser.cancelInstallation() }.controlSize(.small)
@@ -152,14 +173,19 @@ struct WebsiteSourceView: View {
             }
             if let error = browser.bindingError { Text(error).font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
             if browser.boundAccount != nil, !browser.identityMismatch, !browser.bindingLoading {
-                Button { choosingRepository = true } label: {
+                Button {
+                    choosingRepository = true
+                    if browser.repositories.isEmpty { Task { await browser.refreshRepositories() } }
+                } label: {
                     HStack { Image(systemName: "folder"); Text(browser.selectedRepository ?? "选择网站仓库").lineLimit(1).truncationMode(.middle); Spacer(); Image(systemName: "chevron.up.chevron.down").font(.caption2) }
-                }.disabled(browser.repositoriesLoading)
+                }.disabled(browser.repositoriesLoading || browser.startupRestoring || editor.loading)
                 if let error = browser.repositoryError { Text(error).font(.caption).foregroundStyle(.orange); Button("重新读取仓库") { Task { await browser.refreshRepositories() } }.controlSize(.small) }
                 if !browser.branches.isEmpty {
-                    Picker("分支", selection: Binding(get: { browser.selectedBranch ?? "" }, set: { branch in Task { guard await editor.preserveForSourceChange() else { return }; await browser.chooseBranch(branch) } })) {
+                    Picker("分支", selection: Binding(get: { browser.selectedBranch ?? "" }, set: { branch in Task { guard await editor.prepareForSelectionChange() else { return }; await browser.chooseBranch(branch) } })) {
                         ForEach(browser.branches) { Text($0.name).tag($0.name) }
-                    }.disabled(editor.publishing)
+                    }.disabled(editor.publishing || editor.loading || browser.startupRestoring)
+                } else if let branch = browser.selectedBranch {
+                    Text("分支候选：\(branch)").font(.caption).foregroundStyle(.black)
                 }
                 if let error = browser.branchError { Text(error).font(.caption).foregroundStyle(.orange); Button("重新读取分支", action: retryCatalog).controlSize(.small) }
             }
@@ -176,20 +202,20 @@ private struct WebsiteRepositoryChooser: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack { Text("选择网站代码仓库").font(.title2.bold()); Spacer(); Button("完成") { dismiss() } }
-            Text("选择你部署网站所用的代码仓库，随后选择对应分支。").font(.caption).foregroundStyle(.secondary)
-            TextField("搜索仓库名称", text: $query).textFieldStyle(.roundedBorder)
+            Text("选择你部署网站所用的代码仓库，随后选择对应分支。").font(.caption).foregroundStyle(.black)
+            BlackPlaceholderTextField("搜索仓库名称", text: $query).textFieldStyle(.roundedBorder)
             List(selection: Binding<String?>(get: { browser.selectedRepository }, set: { value in
                 guard let value else { return }; dismiss()
-                Task { guard await editor.preserveForSourceChange() else { return }; await browser.chooseRepository(value) }
+                Task { guard await editor.prepareForSelectionChange() else { return }; await browser.chooseRepository(value) }
             })) {
                 ForEach(repositories) { repo in
-                    HStack { Image(systemName: repo.isPrivate ? "lock.fill" : "folder"); Text(repo.fullName); Spacer(); if repo.isPrivate { Text("私有").font(.caption).foregroundStyle(.secondary) } }.padding(.vertical, 6).tag(repo.fullName)
+                    HStack { Image(systemName: repo.isPrivate ? "lock.fill" : "folder"); Text(repo.fullName); Spacer(); if repo.isPrivate { Text("私有").font(.caption).foregroundStyle(.black) } }.padding(.vertical, 6).tag(repo.fullName)
                 }
             }.listStyle(.inset)
             if browser.repositoriesLoading {
                 WebsiteLoadStatusView(progress: browser.requestProgress ?? WebsiteLoadProgress(stage: .loadingRepositories),
                     startedAt: browser.requestStartedAt, timeout: browser.requestTimeout, compact: true)
-            } else if repositories.isEmpty { Text("没有匹配的可访问仓库").font(.caption).foregroundStyle(.secondary) }
+            } else if repositories.isEmpty { Text("没有匹配的可访问仓库").font(.caption).foregroundStyle(.black) }
             Button("刷新仓库列表") { Task { await browser.refreshRepositories() } }.disabled(browser.repositoriesLoading)
         }.padding(22).frame(width: 560, height: 480)
     }
@@ -209,16 +235,18 @@ struct WebsiteCanvasView: View {
     private var catalogLoading: Bool {
         editor.sourceChoice == .github && (browser.startupRestoring || browser.repositoriesLoading || browser.branchesLoading || browser.requestProgress != nil)
     }
-    private var pendingOpen: Bool {
-        editor.sourceChoice == .github && browser.selectionIsReady && editor.location == nil && editor.loadFailure == nil
-    }
+    private var hasOpenedSelection: Bool { WebsiteSourceActions.hasOpenedSelection(browser: browser, editor: editor) }
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            feedback
+            if hasOpenedSelection {
+                header
+                feedback
+            }
             pageContent
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.background)
         .onChange(of: catalogLoading) { _, value in if value { editor.webView.resignEditingFocus() } }
         .onChange(of: editor.loadFailure) { _, message in if message != nil { showingLoadFailure = true } }
         .alert("网站加载失败", isPresented: $showingLoadFailure) {
@@ -236,7 +264,7 @@ struct WebsiteCanvasView: View {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(editor.location?.displayName ?? "网页文字编辑器").font(.headline).lineLimit(1).truncationMode(.middle)
-                    Text(editor.loading || catalogLoading || pendingOpen ? "正在准备网站…" : editor.hasChanges ? "\(editor.changes.count) 处文案改动" : "点击网页中的文字开始编辑").font(.caption).foregroundStyle(.secondary)
+                    Text(editor.loading || catalogLoading ? "正在准备网站…" : editor.hasChanges ? "\(editor.changes.count) 处文案改动" : "点击网页中的文字开始编辑").font(.caption).foregroundStyle(.black)
                 }
                 Spacer()
                 Button(editor.editing ? "预览模式" : "编辑文字") { Task { await editor.toggleEditing() } }.disabled(editor.preview == nil || editor.publishing || editor.loading || catalogLoading)
@@ -279,7 +307,7 @@ struct WebsiteCanvasView: View {
                 .font(.caption).foregroundStyle(.orange).padding(12).background(.orange.opacity(0.06))
         }
         if !isFullscreen, let notice = editor.notice {
-            HStack { Text(notice).textSelection(.enabled); Spacer(); Button { editor.notice = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }.font(.caption).foregroundStyle(.secondary).padding(10)
+            HStack { Text(notice).textSelection(.enabled); Spacer(); Button { editor.notice = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }.font(.caption).foregroundStyle(.black).padding(10)
         }
         if !isFullscreen, let publication = editor.publication {
             HStack { Image(systemName: publication.state == .succeeded ? "checkmark.circle" : "clock"); Text(publication.message); Spacer(); if let url = publication.detailsURL { Link("查看发布流程", destination: url) } }
@@ -288,7 +316,7 @@ struct WebsiteCanvasView: View {
     }
 
     @ViewBuilder private var pageContent: some View {
-        if editor.preview != nil {
+        if hasOpenedSelection {
             WebsiteSurfaceView(editor: editor, controller: editor.webView)
             .disabled(editor.publishing)
             .allowsHitTesting(!editor.loading && !catalogLoading)
@@ -301,7 +329,7 @@ struct WebsiteCanvasView: View {
                             Button("保存草稿") { Task { await editor.saveDraft() } }.keyboardShortcut("s")
                                 .disabled(editor.publishing || editor.loading || catalogLoading)
                             if editor.savingDraft { ProgressView().controlSize(.mini) }
-                            else { Text(editor.draftIsCurrent ? "已保存" : "未保存").foregroundStyle(.secondary) }
+                            else { Text(editor.draftIsCurrent ? "已保存" : "未保存").foregroundStyle(.black) }
                         }
                         Divider().frame(height: 16)
                         Button(action: exitFullscreen) { Label("退出全屏", systemImage: "arrow.down.right.and.arrow.up.left") }
@@ -325,13 +353,13 @@ struct WebsiteCanvasView: View {
                     if editor.savingDraft { ProgressView().controlSize(.mini) }
                     else if editor.draftIsCurrent { Text("本机草稿已保存") }
                     else if editor.hasChanges { Text("当前文字尚未保存") }
-                }.font(.caption2).foregroundStyle(.secondary).padding(10).background(.bar)
+                }.font(.caption2).foregroundStyle(.black).padding(10).background(.bar)
             }
         } else if catalogLoading {
             WebsiteLoadStatusView(progress: browser.requestProgress ?? WebsiteLoadProgress(stage: .checkingAccount),
-                startedAt: browser.requestStartedAt, timeout: browser.requestTimeout)
+                startedAt: browser.requestStartedAt, timeout: browser.requestTimeout, cancel: browser.cancelLoadingSelection)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if editor.loading || pendingOpen {
+        } else if editor.loading {
             WebsiteLoadStatusView(progress: editor.loadProgress ?? WebsiteLoadProgress(stage: .readingContent),
                 startedAt: editor.loadStartedAt, timeout: editor.loadTimeout, cancel: editor.cancelLoading)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -349,28 +377,30 @@ struct WebsiteCanvasView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         else {
-            ContentUnavailableView("在网页上直接改文字", systemImage: "pencil.and.outline", description: Text("从左侧选择网站仓库或本地文件夹。这里将呈现原网页，修改后可保存草稿，再交给 Agent 提交和发布。"))
+            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
     private var reviewSheet: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(editor.submissionLabel).font(.title2.bold())
-            Text(editor.location?.displayName ?? "").font(.subheadline).foregroundStyle(.secondary)
+            Text(editor.location?.displayName ?? "").font(.subheadline).foregroundStyle(.black)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(editor.changes) { change in
                         VStack(alignment: .leading, spacing: 6) {
                             Text(change.label).font(.headline)
-                            Text(change.oldValue.isEmpty ? "（原文为空）" : change.oldValue).foregroundStyle(.secondary)
+                            Text(change.oldValue.isEmpty ? "（原文为空）" : change.oldValue).foregroundStyle(.black)
                             Text(change.newValue.isEmpty ? "（修改后为空）" : change.newValue).foregroundStyle(.primary)
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
                     }
                 }
             }
-            if editor.location?.kind == .github { TextField("提交说明", text: $commitMessage).textFieldStyle(.roundedBorder) }
+            if editor.location?.kind == .github {
+                BlackPlaceholderTextField("提交说明", text: $commitMessage).textFieldStyle(.roundedBorder)
+            }
             Text(editor.location?.kind == .github ? "提交成功后，将由仓库现有工作流处理网站发布。" : "会更新选中项目的正式文案文件；Git 提交和部署可由 Agent 继续处理。")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(.black)
             HStack { Button("返回编辑") { editor.reviewing = false }; Spacer(); Button(editor.submissionLabel) { Task { await editor.submit(message: commitMessage) } }.buttonStyle(.borderedProminent) }
         }.padding(22).frame(width: 610, height: 560)
     }
