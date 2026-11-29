@@ -4,6 +4,8 @@ The public repository is `dev-zy23/AgentShelf`. The first public release is `0.1
 
 Follow `docs/architecture.md` for ordinary changes. New projects and architecture-wide redesigns use `architecture-kickoff` first. Product name, version, and Bundle ID are defined by `ProductInfo`.
 
+Work directly on `main` for routine changes. Create a separate branch only when there is a concrete need.
+
 Commit subjects use English `type: summary` or `type(scope): summary`, with lowercase type/scope, an active concise summary, and no trailing period.
 
 Do not commit user data, databases, drafts, caches, credentials, `work/`, `outputs/`, build products, private research materials, or rejected design variants. Public documentation describes the current release and its verified boundaries rather than private development history. The project is licensed under GPL-3.0; check provenance before adding third-party code or redistributable assets.

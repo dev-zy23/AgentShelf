@@ -109,7 +109,7 @@ public enum GitHubError: Error, LocalizedError, Equatable, Sendable {
         case .notFound: return "找不到该仓库、分支或提交，或当前账号无权访问。"
         case .invalidInput: return "请填写 owner/repository 格式的仓库、有效分支或 7–40 位提交 SHA。"
         case .invalidResponse: return "GitHub 返回的数据无法读取。请稍后刷新。"
-        case .commandFailed: return "GitHub 请求失败，请检查 gh auth status 后重试。"
+        case .commandFailed: return "GitHub 请求未能完成，请稍后重试；已保存的网页和草稿仍然保留。"
         case .forbidden: return "当前 GitHub 授权无法访问此资源，或 API 请求受限。请检查仓库权限、组织授权或稍后重试。"
         case .catalogLimit: return "仓库或分支目录超过 10000 项，无法完整载入。请缩小 GitHub 授权范围后重试。"
         case .authorizationChanged: return "GitHub CLI 当前账号已改变。请重新连接账号，再选择仓库与分支。"

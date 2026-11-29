@@ -61,6 +61,11 @@ final class GitHubBrowserModelTests: XCTestCase {
             fi
             /bin/cat "$fixture_dir/repos.json";;
           repos/test/one/branches)
+            if [ -f "$fixture_dir/transient-branch-error" ]; then
+              /bin/rm "$fixture_dir/transient-branch-error"
+              echo 'Get "https://api.github.com/repos/test/one/branches": unexpected EOF' >&2
+              exit 1
+            fi
             if [ -f "$fixture_dir/branch-error" ]; then
               echo 'HTTP 403 Forbidden' >&2
               exit 1
@@ -159,6 +164,37 @@ final class GitHubBrowserModelTests: XCTestCase {
         XCTAssertNil(model.snapshot, "Website startup must not load obsolete commit history")
         let requests = try String(contentsOf: fixture.directory.appendingPathComponent("requests.txt"), encoding: .utf8)
         XCTAssertFalse(requests.contains("/commits"))
+    }
+
+    func testStartupRecoversFromTransientBranchFailureWithoutRebinding() async throws {
+        let fixture = try fixture(loadsCommitHistory: false)
+        await saveNondefaultSelection(fixture)
+        let savedBinding = fixture.defaults.data(forKey: "github.binding.v1")
+        let savedSelection = try XCTUnwrap(fixture.defaults.data(forKey: "github.selection.v1.1"))
+        let requestsURL = fixture.directory.appendingPathComponent("requests.txt")
+        try Data().write(to: requestsURL)
+        try Data().write(to: fixture.directory.appendingPathComponent("transient-branch-error"))
+
+        let model = restoredModel(fixture)
+        await model.restore()
+
+        XCTAssertTrue(model.selectionIsReady)
+        XCTAssertEqual(model.selectedRepository, "test/one")
+        XCTAssertEqual(model.selectedBranch, "feature/中文")
+        XCTAssertEqual(model.boundAccount?.id, 1)
+        XCTAssertFalse(model.identityMismatch)
+        XCTAssertFalse(model.startupRestoring)
+        XCTAssertNil(model.repositoryError)
+        XCTAssertNil(model.branchError)
+        XCTAssertNil(model.requestProgress)
+        XCTAssertNil(model.snapshot)
+        XCTAssertEqual(fixture.defaults.data(forKey: "github.binding.v1"), savedBinding)
+        let restoredSelection = try XCTUnwrap(fixture.defaults.data(forKey: "github.selection.v1.1"))
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: restoredSelection),
+                       try JSONDecoder().decode([String: String].self, from: savedSelection))
+        let requests = try String(contentsOf: requestsURL, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(requests.filter { $0 == "repos/test/one/branches" }.count, 2)
+        XCTAssertFalse(requests.contains { $0.contains("/commits") })
     }
 
     func testCancelledStartupIsJoinedAndRetriedByReplacementRestoreTask() async throws {

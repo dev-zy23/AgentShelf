@@ -5,10 +5,12 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">Edit your website in place. Hand the draft to your agent.</p>
-<p align="center"><strong>0.1.0 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.1.1 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 
 AgentShelf is a native Mac editor for website copy. Connect a GitHub repository and branch, or open a local website folder, edit text on the page, and save a local draft. Review and write the changes back yourself, or hand them to an agent for committing and publishing. A menu bar entry and a Q&A archive are also included. The current interface is in Simplified Chinese.
+
+**0.1.1 fix**: read-only GET requests retry at most once after a transient network or GitHub service failure within the original total deadline; writes are never retried automatically, and generic request failures no longer suggest that authentication has expired.
 
 ## Features
 
@@ -36,7 +38,7 @@ The script builds for the current Mac's architecture and writes these artifacts 
 | --- | --- |
 | `AgentShelf.app` | Native app, including `Contents/Helpers/agentshelf` |
 | `agentshelf` | Standalone CLI for terminals, scripts and agents |
-| `AgentShelf-0.1.0-macOS-<architecture>.zip` | App archive generated with `--zip` |
+| `AgentShelf-0.1.1-macOS-<architecture>.zip` | App archive generated with `--zip` |
 
 Local build artifacts use ad-hoc signing. The script does not perform Developer ID signing or Apple notarization.
 

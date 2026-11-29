@@ -20,6 +20,22 @@ final class GitHubServiceTests: XCTestCase {
         return url
     }
 
+    private func countedExecutable(in directory: URL, body: String) throws -> URL {
+        let counter = directory.appendingPathComponent("request-count")
+        return try executable(in: directory, body: """
+        counter=\(quote(counter.path))
+        count=0
+        if [ -f "$counter" ]; then count=$(/bin/cat "$counter"); fi
+        count=$((count + 1))
+        printf '%s' "$count" > "$counter"
+        \(body)
+        """)
+    }
+
+    private func requestCount(in directory: URL) -> Int {
+        Int((try? String(contentsOf: directory.appendingPathComponent("request-count"), encoding: .utf8)) ?? "") ?? 0
+    }
+
     private func commit(files: [[String: Any]]? = nil, message: String = "feat: 保存中文问答\n\n正文") -> [String: Any] {
         var result: [String: Any] = ["sha": sha, "html_url": "https://github.com/dev-zy23/demo/commit/\(sha)",
             "commit": ["message": message, "author": ["name": "测试用户", "date": "2026-11-29T01:02:03Z"]]]
@@ -154,6 +170,93 @@ final class GitHubServiceTests: XCTestCase {
             do { _ = try await service.recent(repository: "dev-zy23/demo", branch: "main"); XCTFail("Expected \(expected)") }
             catch { XCTAssertEqual(error as? GitHubError, expected) }
         }
+    }
+
+    func testReadOnlyGETRecoversOnceFromExplicitTransientTransportAndServerFailures() async throws {
+        let dir = try directory()
+        let response = try fixture([commit()], in: dir)
+        for message in ["unexpected EOF", "proxyconnect tcp: EOF", "stream error: stream ID 401; INTERNAL_ERROR; trace 503; received from peer",
+                        "http2: server sent GOAWAY and closed the connection", "gh: Bad Gateway (HTTP 502)"] {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("request-count"))
+            let binary = try countedExecutable(in: dir, body: """
+            if [ "$count" = 1 ]; then printf '%s\\n' \(quote(message)) >&2; exit 1; fi
+            /bin/cat \(quote(response.path))
+            """)
+            let service = GitHubService(cacheDirectory: dir, executableURL: binary)
+            let result = try await service.recent(repository: "dev-zy23/demo", branch: "main")
+            XCTAssertEqual(result.commits.first?.sha, sha)
+            XCTAssertEqual(requestCount(in: dir), 2, message)
+        }
+    }
+
+    func testPUTAndAuthenticationCommandsNeverRetryUncertainTransportFailure() async throws {
+        let dir = try directory()
+        let binary = try countedExecutable(in: dir, body: "echo 'unexpected EOF' >&2\nexit 1")
+        let service = GitHubService(cacheDirectory: dir, executableURL: binary)
+        do {
+            _ = try await service.request(method: "PUT", endpoint: "repos/test/site/contents/content.json")
+            XCTFail("Expected an uncertain write transport failure")
+        } catch let failure as GitHubRequestFailure {
+            XCTAssertEqual(failure.error, .network)
+        }
+        XCTAssertEqual(requestCount(in: dir), 1, "A failed PUT must never be repeated")
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("request-count"))
+        let status = await service.connectionStatus()
+        XCTAssertFalse(status.isConnected)
+        XCTAssertTrue(status.message.contains("网络"))
+        XCTAssertEqual(requestCount(in: dir), 1, "An auth operation is not a read-only API GET")
+    }
+
+    func testAuthenticationPermissionUnknownAndOtherHTTP4xxFailuresAreNotRetried() async throws {
+        let dir = try directory()
+        let cases: [(String, GitHubError)] = [
+            ("gh: Bad credentials (HTTP 401)", .authentication),
+            ("gh: Forbidden (HTTP 403)", .forbidden),
+            ("gh: Not Found (HTTP 404)", .notFound),
+            ("HTTP 429 Too Many Requests, unexpected EOF, trace 503", .commandFailed),
+            ("unclassified failure, trace 401403404503", .commandFailed)
+        ]
+        for (message, expected) in cases {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("request-count"))
+            let binary = try countedExecutable(in: dir, body: "printf '%s\\n' \(quote(message)) >&2\nexit 1")
+            let service = GitHubService(cacheDirectory: dir, executableURL: binary)
+            do { _ = try await service.recent(repository: "dev-zy23/demo", branch: "main"); XCTFail("Expected \(expected)") }
+            catch { XCTAssertEqual(error as? GitHubError, expected) }
+            XCTAssertEqual(requestCount(in: dir), 1, message)
+        }
+        XCTAssertFalse(GitHubError.commandFailed.localizedDescription.contains("gh auth status"))
+        XCTAssertFalse(GitHubError.commandFailed.localizedDescription.contains("重新绑定"))
+    }
+
+    func testReadRetryAndBackoffShareTheOriginalTotalDeadline() async throws {
+        let dir = try directory()
+        let binary = try countedExecutable(in: dir, body: """
+        if [ "$count" = 1 ]; then /bin/sleep 0.6; echo 'unexpected EOF' >&2; exit 1; fi
+        exec /bin/sleep 10
+        """)
+        let service = GitHubService(cacheDirectory: dir, executableURL: binary, timeout: 2)
+        let started = Date()
+        do { _ = try await service.recent(repository: "dev-zy23/demo", branch: "main"); XCTFail("Expected shared deadline") }
+        catch { XCTAssertEqual(error as? GitHubError, .timeout) }
+        XCTAssertEqual(requestCount(in: dir), 2)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2.5, "The second request must only use the budget left by the first request and backoff")
+    }
+
+    func testCancellationStopsReadRetryBeforeASecondAttempt() async throws {
+        let dir = try directory()
+        let binary = try countedExecutable(in: dir, body: "echo 'unexpected EOF' >&2\nexit 1")
+        let service = GitHubService(cacheDirectory: dir, executableURL: binary)
+        let task = Task { try await service.recent(repository: "dev-zy23/demo", branch: "main") }
+        for _ in 0..<200 {
+            if requestCount(in: dir) == 1 { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(requestCount(in: dir), 1)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        task.cancel()
+        do { _ = try await task.value; XCTFail("Expected cancellation") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertEqual(requestCount(in: dir), 1)
     }
 
     func testTimeoutTerminatesChildAndReturnsPromptly() async throws {

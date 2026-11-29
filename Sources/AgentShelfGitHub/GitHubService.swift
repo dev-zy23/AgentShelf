@@ -217,8 +217,32 @@ public actor GitHubService {
     }
 
     private func command(_ arguments: [String], requestTimeout: TimeInterval? = nil, preserveStatus: Bool = false) async throws -> Data {
+        let deadline = ProcessInfo.processInfo.systemUptime + max(0.05, min(20, requestTimeout ?? timeout))
+        let method = arguments.firstIndex(of: "--method").flatMap { $0 + 1 < arguments.count ? arguments[$0 + 1] : nil }
+        let readOnlyGET = arguments.first == "api" && method == "GET"
+        for attempt in 0...1 {
+            try Task.checkCancellation()
+            let budget = deadline - ProcessInfo.processInfo.systemUptime
+            guard budget > 0 else { throw GitHubError.timeout }
+            do {
+                return try await commandOnce(arguments, timeout: budget, preserveStatus: preserveStatus)
+            } catch {
+                let reason = (error as? GitHubRequestFailure)?.error ?? (error as? GitHubError)
+                guard readOnlyGET, attempt == 0, reason == .network || reason == .serviceUnavailable else { throw error }
+                try Task.checkCancellation()
+                // Backoff and both executions share the original deadline. Mutations,
+                // auth operations and unclassified errors never enter this branch.
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0.1 else { throw error }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        throw GitHubError.timeout
+    }
+
+    private func commandOnce(_ arguments: [String], timeout: TimeInterval, preserveStatus: Bool) async throws -> Data {
         guard let executable = GitHubExecutable.resolve(executableURL) else { throw GitHubError.missingCLI }
-        let output = try await ProcessRunner.run(executable: executable, arguments: arguments, timeout: requestTimeout ?? timeout)
+        let output = try await ProcessRunner.run(executable: executable, arguments: arguments, timeout: timeout)
         try Task.checkCancellation()
         guard output.status == 0 else {
             let text = String(data: output.stderr, encoding: .utf8)?.lowercased() ?? ""
@@ -245,15 +269,17 @@ public actor GitHubService {
         case 401?: return .authentication
         case 403?: return .forbidden
         case 404?, 409?, 422?: return .notFound
+        case let code? where (400...499).contains(code): return .commandFailed
         default: break
         }
-        if text.contains("401") || text.contains("bad credentials") || text.contains("not logged") || text.contains("auth login") || text.contains("token is invalid") { return .authentication }
+        if text.contains("bad credentials") || text.contains("not logged") || text.contains("auth login") || text.contains("token is invalid") { return .authentication }
         let networkMessages = ["could not resolve", "no such host", "network is unreachable", "dial tcp",
             "connection refused", "connection reset", "tls handshake", "i/o timeout", "failed to connect",
-            "error connecting", "check your internet connection", "temporary failure in name resolution", "connection failed"]
+            "error connecting", "check your internet connection", "temporary failure in name resolution", "connection failed",
+            "unexpected eof", "proxyconnect", "http2: stream error", "stream error: stream id",
+            "http2: server sent goaway", "http2: client connection lost"]
         if networkMessages.contains(where: text.contains) { return .network }
-        if text.contains("403") || text.contains("resource not accessible") || text.contains("saml enforcement") { return .forbidden }
-        if text.contains("404") || text.contains("422") || text.contains("409") { return .notFound }
+        if text.contains("resource not accessible") || text.contains("saml enforcement") { return .forbidden }
         if authCommand || status == 4 { return .authentication }
         return .commandFailed
     }
