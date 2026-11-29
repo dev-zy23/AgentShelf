@@ -1,0 +1,97 @@
+# AgentShelf 0.1.0 架构
+
+2026-11-29。首个公开版本采用 Swift、SwiftUI、AppKit、WKWebView 和系统 SQLite，最低支持 macOS 14。主流程是打开 GitHub 分支或本地网站文件夹，呈现网页、直接编辑文字、保存本机草稿，再由用户或 Agent 写回来源并检查发布。问答记录提供独立的本地保存、检索和 Markdown 上下文导出入口。
+
+## 设计依据与适用范围
+
+- [Sveltia 内容模型](https://github.com/sveltia/sveltia-cms/blob/136881d39277b710a69028d1b772a8b2083c8bcf/src/lib/services/config/loader.js)与[预览模板](https://github.com/sveltia/sveltia-cms/blob/136881d39277b710a69028d1b772a8b2083c8bcf/src/lib/services/api/methods/register-preview-template.js)：可视编辑需要显式内容模型与渲染适配。本项目借鉴草稿和预览分离，不尝试从任意运行时 DOM 反推源码。
+- [Decap 后端配置](https://github.com/decaporg/decap-cms/blob/4589962560fcff888596cce6ee9cf6bcfa339764/dev-test/backends/github/config.yml)：内容字段和后端来源可以分层。GitHub 与本地文件夹因此共享文档、预览、变更清单和草稿流程。上述项目仅作为设计参考，未复制其代码。
+- [GitHub Contents API](https://docs.github.com/en/rest/repos/contents#create-or-update-file-contents)支持携带原 blob SHA 的单文件更新。应用用它写回正式文案；发生冲突时保留草稿，不强推、不改分支引用，也不绕过受保护分支。
+
+首个文案适配器面向 `public/content.json` 或根目录 `content.json` 驱动的静态网站，要求 `schemaVersion: 1`、`site.navigation` 和 `pages` 结构，以及 `home`、`works`、`solutions`、`notes`、`about` 五个页面标识。HTML 模板还需提供约定的内容注入标记与 DOM/渲染绑定，具体格式见 README。正式文字映射为稳定字段 ID，只允许白名单字符串变化；图片、链接路径、布局配置和未知字段保持原样。其他网站结构需要增加适配器，应用不会执行仓库构建脚本或用源码替代可视预览。
+
+## 分层
+
+箭头表示源码调用或依赖；会话接收符合来源协议的实现。
+
+```mermaid
+flowchart TD
+  UI[SwiftUI / AppKit 界面] --> Session[WebsiteEditorModel]
+  Session --> Source[WebsiteProjectSource 协议]
+  GitHub[GitHubWebsiteSource] --> Source
+  Folder[LocalFolderWebsiteSource] --> Source
+  Session --> Document[WebsiteDocument 文案规则]
+  Session --> Preview[WebsitePreviewBuilder / 编辑桥]
+  Preview --> Document
+  Session --> Drafts[WebsiteDraftStore]
+  CLI[Agent CLI] --> Drafts
+  CLI --> Source
+  CLI --> Document
+  GitHub --> Gh[gh API / gh 认证]
+  Gh --> API[GitHub Contents / Actions API]
+  UI --> Notes[共享问答业务层]
+  CLI --> Notes
+  Notes --> SQLite[(系统 SQLite)]
+```
+
+来源层负责读取、修订核对和保存；文档层统一判断可编辑字段及提交前校验；会话层协调当前文档、预览、草稿和取消。用户输入只更新内存与本机草稿，点击提交或明确要求 Agent 提交后才写回来源。GitHub 提交成功与网站发布完成分别显示。
+
+## 预览与系统交互
+
+预览使用所选修订的 HTML、CSS、JavaScript 和图片，注入当前草稿和页面标识。WKWebView 采用临时数据存储及自定义只读资源协议，禁止原生文件访问、外部资源请求和任意导航。编辑桥仅接收主框架、本次 nonce、已知字段 ID 和受限长度纯文本；网页没有账号、原生文件或提交接口。
+
+原生全屏复用同一文档和 WKWebView，隐藏编辑区以外的分栏及工具栏，保留编辑、保存和退出操作。退出时恢复原分栏布局；若窗口原先已处于原生全屏 Space，退出网页呈现不强制退出该 Space。
+
+菜单栏、全局快捷键和 macOS Services 提供主动保存文本的入口，不持续监控剪贴板。问答原文、追加内容和可选来源链接保存在本机，界面与 CLI 共用规则及存储。
+
+## 来源、加载与提交
+
+GitHub 绑定复用 GitHub CLI 的认证，验证账号 ID 后列出其可访问仓库与分支。已保存选择先作为候选，完成权限与分支校验后才打开网站；本地文件夹恢复独立进行。缺少 gh 时，用户确认后可从官方发布源下载、核验 SHA256，并安装到应用自己的工具目录，不使用管理员权限或修改全局 PATH。项目不随包分发 gh 二进制。
+
+GitHub 来源固定分支 head，再按 Git Tree 和 Blob SHA 读取正式文案与静态资源，避免混合不同修订。目录被截断、文件缺失或资源超限时明确失败；不会把部分快照标记为完整。更新仅对正式文案执行一次带分支和原 SHA 的 Contents PUT，正文写入私有临时 JSON 文件，不放入进程参数。写入结果不明确时保留草稿，先核对远端，不自动重试写请求。
+
+本地来源由用户选择项目目录，使用目录描述符和不跟随符号链接的读取方式限制访问范围；保存前重新核对内容摘要及目录身份，并原子替换正式文案。该保存不代表 Git 提交或网站部署。Agent CLI 读取同一份草稿和基准，调用相同来源协议写回；并发新增的文字通过修订和内容核对保留为新的待提交草稿。
+
+`WebsiteLoadProgress` 报告账号、分支、目录、文案、资源和校验阶段。进度数量仅在实际完成读取或校验缓存后增加，不以时间推算完成百分比。仓库和分支目录请求各有 20 秒预算；网站读取默认共享 60 秒总截止时间，资源最多 3 个并行，常规 gh API 最多 4 个执行槽，排队计入请求预算。
+
+资源读取完成后进入独立的 WebKit 呈现阶段，默认上限 12 秒。DOM、样式、字体和编辑桥就绪后开放编辑。刷新保留旧页面并暂停输入；失败显示实际原因和重试入口，取消不作为错误弹出。过时任务的进度及结果由会话代次校验丢弃。
+
+发布检查只关联对应 commit SHA 的部署或 Pages 运行，不把普通 CI、其他提交或单次 Contents PUT 当作上线证明。未发现相应部署、等待批准、运行中、成功和失败有独立状态；当前仍有未提交草稿时，不展示旧提交的成功状态冒充新文字已上线。
+
+## 目录
+
+```text
+Sources/AgentShelfWebsite/    来源协议、文案、文件夹来源、草稿与预览
+Sources/AgentShelfGitHub/     GitHub 来源、认证、安装及发布状态 API
+Sources/AgentShelfApp/        原生窗口、来源选择、网页编辑和菜单入口
+Sources/AgentShelfCore/       问答存储、Markdown 导出、产品配置与路径
+Sources/AgentShelfCLI/        问答命令和网站草稿交接
+Sources/CSQLite/              系统 SQLite 的模块声明
+Tests/                       持久化、来源、并发、预览及原生生命周期回归
+assets/                      当前应用图标源文件与设计说明
+scripts/                     App、内置 helper 和外置 CLI 打包
+docs/                        架构与验证记录
+work/                        本机中间文件和隔离验收数据，不纳入版本库
+outputs/                     本机构建产物，不纳入版本库
+```
+
+产品名、版本和 Bundle ID 统一由 `ProductInfo` 定义。内置 CLI 位于 `Contents/Helpers/agentshelf`，与主程序分目录，以兼容默认大小写不敏感的 Mac 卷。
+
+## 数据与资源
+
+| 数据 | 持久副本与限制 | 失败与生命周期 |
+| --- | --- | --- |
+| 正式文案 | GitHub 分支或所选目录；UTF-8 最多 1 MiB | 校验及修订检查通过后才保存；失败保留原件 |
+| 本机草稿 | `Application Support/AgentShelf/WebsiteDrafts`；按来源与文档隔离 | 私有权限、原子写入、跨进程锁；不作为缓存淘汰 |
+| 网站资源 | 单文件最多 5 MiB、总计 32 MiB、最多 128 项 | 只读允许的静态资源，不读 `.git`、`.env` 或隐藏路径 |
+| GitHub 快照 | 最多 5 份且总计不超过 64 MiB | 可重建缓存；按账号、仓库、分支和 head 隔离 |
+| 加载与网页消息 | 当前会话中的阶段、nonce、已知字段和纯文本 | 取消、超时或来源变化后丢弃过时回调 |
+| 保存与提交回执 | 草稿关联的修订、commit SHA 和链接 | 本地保存、GitHub 提交和网站发布分别处理 |
+| 问答记录 | `Application Support/AgentShelf/notes.sqlite3` | SQLite WAL、事务和 schema 迁移；支持 Markdown 导出 |
+| GitHub 凭据 | 由 gh 管理；应用不复制 token | 账号变化须重新核对，不能跨账号复用缓存 |
+
+诊断提示不主动记录正文、剪贴板或凭据。CLI 的显式读取、导出和 JSON 输出按用户命令返回相应内容。版本库及发布包不得包含本机数据库、草稿、缓存、凭据或隔离验收资料。
+
+## 验证
+
+验证包含共享文案规则、两来源修订冲突、跨进程草稿、账号变化、超时与取消、实际 WebKit 生命周期、原生全屏和 GUI—CLI 交接。真实站点仅用于获准的只读样本核对；网站写入使用替身或临时本地项目。已执行结果与未验证边界见 [validation.md](validation.md)。

@@ -1,0 +1,12 @@
+.build/
+.swiftpm/
+.DS_Store
+work/
+outputs/
+*.xcuserstate
+# Local design alternatives and superseded planning notes.
+assets/app-icon-v2.png
+assets/app-icon-v3.png
+assets/app-icon-v4*.png
+assets/app-icon-v4-design.md
+docs/architecture-0.1.md

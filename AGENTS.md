@@ -1,0 +1,17 @@
+# Development
+
+The public repository is `dev-zy23/AgentShelf`. The first public release is `0.1.0`. Fixes increment the patch version, features increment the minor version, and a production release uses `1.0.0`.
+
+Follow `docs/architecture.md` for ordinary changes. New projects and architecture-wide redesigns use `architecture-kickoff` first. Product name, version, and Bundle ID are defined by `ProductInfo`.
+
+Commit subjects use English `type: summary` or `type(scope): summary`, with lowercase type/scope, an active concise summary, and no trailing period.
+
+Do not commit user data, databases, drafts, caches, credentials, `work/`, `outputs/`, build products, private research materials, or rejected design variants. Public documentation describes the current release and its verified boundaries rather than private development history. The project is licensed under GPL-3.0; check provenance before adding third-party code or redistributable assets.
+
+## Website handoff
+
+Use the installed `agentshelf` CLI, the app's `Contents/Helpers/agentshelf`, or `outputs/agentshelf` during local development. Inspect `website drafts --json` and `website show ID --json`, identify the source, and review the text changes and base revision before `website submit ID --json`.
+
+Never replace a draft's base revision with a fresh one to bypass a conflict. Use `website status ID --json` to check the corresponding publication; a GitHub commit alone is not deployment success. For a local folder, submission only saves the content file. Inspect that project's instructions and Git/deployment configuration before continuing with its commit and publishing.
+
+Only perform remote writes when explicitly requested or through the app's submit action. Preserve pending edits and uncertain-write receipts; do not retry writes blindly.

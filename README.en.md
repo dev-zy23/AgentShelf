@@ -1,0 +1,132 @@
+<p align="center">
+  <img src="assets/app-icon-v1.png" width="128" height="128" alt="AgentShelf app icon">
+</p>
+
+<h1 align="center">AgentShelf</h1>
+
+<p align="center">Edit your website in place. Hand the draft to your agent.</p>
+<p align="center"><strong>0.1.0 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><a href="README.md">简体中文</a> · English</p>
+
+AgentShelf is a native Mac editor for website copy. Connect a GitHub repository and branch, or open a local website folder, edit text on the page, and save a local draft. Review and write the changes back yourself, or hand them to an agent for committing and publishing. A menu bar entry and a Q&A archive are also included. The current interface is in Simplified Chinese.
+
+## Features
+
+- **Edit on the page**: change mapped text fields while preserving the layout, images and other data; switch between editing and preview modes.
+- **Two sources**: select a GitHub account, accessible repository and branch, or open a local project root or `public` folder.
+- **Local drafts**: automatic and manual saving, before/after comparisons, and version conflict checks; saving a draft is separate from updating the source.
+- **Full-screen website view**: hide sidebars and app toolbars while keeping floating edit, save and exit controls.
+- **Agent CLI**: read the same drafts, inspect their sources and changes, submit copy, and check publishing status.
+- **Q&A archive**: explicitly save the clipboard, a file or standard input; search, edit, append follow-ups, and export Markdown context. The CLI also supports recent GitHub commits and specific SHAs.
+
+## Build from source
+
+Requires macOS 14 or later and Xcode with the macOS SDK, Swift and command-line tools. This is a Swift Package Manager project; `Package.swift` requires Swift tools 5.10 or newer.
+
+```sh
+git clone https://github.com/dev-zy23/AgentShelf.git
+cd AgentShelf
+./scripts/build-app.sh --zip
+open outputs/AgentShelf.app
+```
+
+The script builds for the current Mac's architecture and writes these artifacts to `outputs/`:
+
+| Artifact | Purpose |
+| --- | --- |
+| `AgentShelf.app` | Native app, including `Contents/Helpers/agentshelf` |
+| `agentshelf` | Standalone CLI for terminals, scripts and agents |
+| `AgentShelf-0.1.0-macOS-<architecture>.zip` | App archive generated with `--zip` |
+
+Local build artifacts use ad-hoc signing. The script does not perform Developer ID signing or Apple notarization.
+
+## Use
+
+1. Open **网站编辑** (Website editor), then choose **GitHub 仓库** (GitHub repository) or **本地文件夹** (Local folder).
+2. For GitHub, connect an account and choose from its accessible repositories and branches. For a local source, select the website's project root or its `public` folder.
+3. Select a page and click text inside a dashed outline to edit it. Use **预览模式** (Preview mode) to view the page and **保存草稿** (Save draft) to save locally.
+4. Under **下一步** (Next step), review the changes and submit them, or choose **保存并复制给 Agent** (Save and copy for agent) and paste the handoff into your agent chat.
+5. Use **刷新网站** (Refresh website) to read the result. Unsubmitted changes are preserved as a draft and refreshed in the preview first.
+
+Writing to GitHub creates a copy update commit on the selected branch. Writing to a local source updates its content file. Deployment is handled by the project's existing workflow; the app reports submission and publishing status separately.
+
+Press **⇧⌘F** for a full-screen website preview. Floating controls let you continue editing and saving. Press **Esc** or click **退出全屏** (Exit full screen) to restore the columns. If the window was already in macOS native full screen, that full-screen Space is preserved.
+
+### Connect GitHub
+
+AgentShelf accesses the GitHub API through [GitHub CLI](https://cli.github.com/). It can reuse an existing `gh` login, or display a device code and open GitHub's official authorization page.
+
+If `gh` is missing, the app asks before installing it. After confirmation, it downloads the official release, verifies its SHA256 checksum, and installs it in the app's own tools directory. No administrator access or global `PATH` change is required. Credentials remain managed by `gh`; disconnecting the app does not log out of `gh`. A Git SSH key alone does not provide API authentication.
+
+## Supported websites
+
+The first adapter targets **static websites driven by `content.json`, with a matching HTML template and renderer**:
+
+- Content is stored in `public/content.json` or `content.json` at the project root.
+- It uses `schemaVersion: 1`, `site.navigation` and `pages`, with page IDs `home`, `works`, `solutions`, `notes` and `about`.
+- The HTML includes the `<!-- ZYAI_SITE_CONTENT -->` injection hook and uses the page structure and text mappings expected by the adapter.
+
+The adapter updates recognized string fields while preserving images, paths, layout and unknown JSON fields. Other templates, content formats and website frameworks require an additional adapter. The preview reads static resources without running the project's npm or build scripts. External network resources and arbitrary navigation are blocked.
+
+## Agent handoff
+
+The app's handoff text includes the draft ID, source and bundled CLI path. You can also use the standalone CLI after building:
+
+```sh
+./outputs/agentshelf website drafts --json
+./outputs/agentshelf website show DRAFT_ID --json
+./outputs/agentshelf website context DRAFT_ID
+./outputs/agentshelf website submit DRAFT_ID --message 'docs: update website copy' --json
+./outputs/agentshelf website status DRAFT_ID --json
+```
+
+`drafts` lists pending drafts by default; `--all` includes records already written back. `show` exposes the original text and changes, while `context` creates a handoff summary. `submit` checks the base revision and preserves the draft on conflicts or uncertain results. `status` distinguishes unsubmitted changes from the publishing status of the corresponding commit. Review the source, diff and intended action before running `submit`.
+
+Q&A and commit examples:
+
+```sh
+printf '%s\n' 'Save this Q&A text' | ./outputs/agentshelf add --stdin --title 'Q&A note'
+./outputs/agentshelf list --search 'Q&A' --json
+./outputs/agentshelf export RECORD_ID --output context.md
+./outputs/agentshelf github list --repo OWNER/REPO --branch main --json
+./outputs/agentshelf --help
+```
+
+## Data and accounts
+
+| Data | Default location |
+| --- | --- |
+| Website drafts and write results | `~/Library/Application Support/AgentShelf/WebsiteDrafts/` |
+| Q&A database | `~/Library/Application Support/AgentShelf/notes.sqlite3` |
+| App-managed GitHub CLI | `~/Library/Application Support/AgentShelf/Tools/gh/bin/gh` |
+| Rebuildable caches | `~/Library/Caches/AgentShelf/` |
+
+Website drafts are isolated by source and contain the original text, current copy and base revision. They stay on this Mac; saving a draft does not modify its source. The app reads clipboard contents or text only when requested and does not monitor the clipboard automatically.
+
+To back up data, close the app and CLI, then copy the `AgentShelf` directory under Application Support. Account bindings and other preferences use macOS UserDefaults. GitHub credentials remain managed by `gh`.
+
+For development, `AGENTSHELF_DATA_DIRECTORY` overrides the draft and database directory, and `AGENTSHELF_CACHE_DIRECTORY` overrides the cache directory. These variables do not replace macOS preference storage.
+
+## Scope and limits
+
+- Content JSON: **1 MiB** maximum. Preview resources: **5 MiB** per file, up to **32 MiB / 128 resources** in total.
+- Repository and branch catalog requests each have a **20-second** budget. A website read has a **60-second** total budget, followed by a **12-second** rendering budget. Progress shows actual stages and completed resources, without promising a network ETA.
+- Q&A imports: **10 MiB** per input, encoded as UTF-8 text.
+- A local save still needs an agent or project tool to perform Git commits and deployment. A successful GitHub commit does not by itself mean the website is live.
+
+## Development
+
+```sh
+swift build
+swift test
+```
+
+The app and CLI share their business modules: `AgentShelfCore` handles Q&A and SQLite; `AgentShelfWebsite` handles copy, drafts, local sources and preview adaptation; `AgentShelfGitHub` handles authentication, GitHub sources and publishing queries. The interface uses SwiftUI, AppKit and WKWebView.
+
+The app icon master is [`assets/app-icon-v1.png`](assets/app-icon-v1.png). Packaging uses `scripts/make-icon.swift` to generate standard sizes and ICNS. Run relevant tests before submitting changes, and keep personal data, credentials, caches and build artifacts out of version control.
+
+## License
+
+The code in this project is distributed under the **GNU General Public License v3.0 only (GPL-3.0-only)**. See [LICENSE](LICENSE).
+
+Copyright (C) 2026 dev-zy23.

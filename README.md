@@ -1,0 +1,132 @@
+<p align="center">
+  <img src="assets/app-icon-v1.png" width="128" height="128" alt="AgentShelf 应用图标">
+</p>
+
+<h1 align="center">AgentShelf</h1>
+
+<p align="center">在原网页上改文字，把草稿交给 Agent。</p>
+<p align="center"><strong>0.1.0 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center">简体中文 · <a href="README.en.md">English</a></p>
+
+AgentShelf 是一个原生 Mac 网页文案编辑器。连接 GitHub 仓库分支，或打开本地网站文件夹，在网页中修改文字并保存草稿；随后自行核对并写回来源，或让 Agent 接手提交和发布。菜单栏与问答记录也保留在同一个应用中。当前界面为简体中文。
+
+## 功能
+
+- **在页面里编辑**：直接修改适配字段中的文字，保留页面布局、图片与非文字数据；可切换编辑和预览模式。
+- **两种来源**：GitHub 账号、可访问仓库与分支选择，以及本地项目根目录或 `public` 文件夹。
+- **本机草稿**：自动保存、手动保存、修改前后对比和版本冲突检查；保存草稿与写回正式内容分开进行。
+- **网页全屏**：隐藏侧栏和应用工具栏，保留悬浮编辑、保存与退出操作。
+- **Agent CLI**：读取同一份草稿、核对来源和差异、提交文案并检查发布状态。
+- **问答记录**：主动保存剪贴板、文件或标准输入；搜索、编辑、追加后续问答，导出 Markdown 上下文。CLI 另支持查看最近 GitHub commits 和指定 SHA。
+
+## 从源码构建
+
+需要 macOS 14 或更新版本，以及包含 macOS SDK、Swift 和命令行工具的 Xcode。项目使用 Swift Package Manager，`Package.swift` 要求 Swift tools 5.10 或更新版本。
+
+```sh
+git clone https://github.com/dev-zy23/AgentShelf.git
+cd AgentShelf
+./scripts/build-app.sh --zip
+open outputs/AgentShelf.app
+```
+
+脚本按当前 Mac 的架构构建，并在 `outputs/` 生成：
+
+| 产物 | 用途 |
+| --- | --- |
+| `AgentShelf.app` | 原生图形应用，含 `Contents/Helpers/agentshelf` |
+| `agentshelf` | 独立 CLI，供终端、脚本与 Agent 调用 |
+| `AgentShelf-0.1.0-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
+
+本地构建产物采用 ad-hoc 签名；脚本不执行 Developer ID 签名或 Apple 公证。
+
+## 使用
+
+1. 打开 **网站编辑**，选择 **GitHub 仓库** 或 **本地文件夹**。
+2. GitHub 来源先绑定账号，再从实际可访问的仓库和分支中选择；本地来源选择网站项目根目录或其 `public` 文件夹。
+3. 选择页面，点击虚线框内的文字编辑。点 **预览模式** 查看页面，点 **保存草稿** 保存到本机。
+4. 通过 **下一步 → 核对修改并提交** 查看文字差异并写回，或选择 **保存并复制给 Agent**，把交接信息粘贴给 Agent。
+5. 点 **刷新网站** 读取结果。有未提交修改时，会先保留草稿并刷新其预览。
+
+GitHub 写回会在所选分支创建文案提交；本地写回只更新项目中的正式文案文件。网站部署由项目已有流程处理，应用分别显示提交与发布状态。
+
+按 **⇧⌘F** 进入网页全屏预览，可通过悬浮操作继续编辑和保存。按 **Esc** 或点击 **退出全屏** 恢复分栏；若窗口进入前已处于 macOS 原生全屏，则保留该全屏 Space。
+
+### GitHub 连接
+
+AgentShelf 通过 [GitHub CLI](https://cli.github.com/) 访问 GitHub API。可复用已有 `gh` 登录；首次连接可在应用中显示设备码并打开 GitHub 官方授权页。
+
+未安装 `gh` 时，应用会先询问是否安装。确认后从官方发布源下载、校验 SHA256 并安装到应用自己的工具目录，无需管理员权限，也不修改全局 `PATH`。凭据由 `gh` 管理；解除应用内绑定不会注销 `gh`。仅配置 Git SSH 密钥还不足以完成 API 登录。
+
+## 当前支持的网站
+
+首个适配器面向 **`content.json` 驱动、带配套 HTML 模板与渲染器的静态站点**：
+
+- 文案位于 `public/content.json` 或项目根目录的 `content.json`。
+- 使用 `schemaVersion: 1`、`site.navigation` 和 `pages`；页面标识为 `home`、`works`、`solutions`、`notes`、`about`。
+- HTML 包含 `<!-- ZYAI_SITE_CONTENT -->` 注入位置，并使用与适配器匹配的页面结构和文字字段映射。
+
+适配器修改已识别的字符串字段，保留图片、路径、布局以及未知 JSON 字段。其他模板、内容格式或网站框架需要新增适配器。预览读取静态资源，不运行项目的 npm 或构建脚本；外部网络资源与任意页面跳转会被拦截。
+
+## 让 Agent 接手
+
+应用生成的交接信息包含草稿 ID、来源和内置 CLI 路径。也可以直接使用构建后的独立 CLI：
+
+```sh
+./outputs/agentshelf website drafts --json
+./outputs/agentshelf website show DRAFT_ID --json
+./outputs/agentshelf website context DRAFT_ID
+./outputs/agentshelf website submit DRAFT_ID --message 'docs: update website copy' --json
+./outputs/agentshelf website status DRAFT_ID --json
+```
+
+`drafts` 默认只列待写回草稿；`--all` 包含已写回记录。`show` 可查看原文和差异，`context` 生成交接说明。`submit` 会核对基准版本，冲突或结果不确定时保留草稿；`status` 区分未提交草稿和对应提交的发布状态。请在核对来源、差异和提交意图后执行 `submit`。
+
+问答与 commit 命令示例：
+
+```sh
+printf '%s\n' '保存这段问答内容' | ./outputs/agentshelf add --stdin --title '问答记录'
+./outputs/agentshelf list --search '问答' --json
+./outputs/agentshelf export RECORD_ID --output context.md
+./outputs/agentshelf github list --repo OWNER/REPO --branch main --json
+./outputs/agentshelf --help
+```
+
+## 数据与账号
+
+| 数据 | 默认位置 |
+| --- | --- |
+| 网站草稿与写回结果 | `~/Library/Application Support/AgentShelf/WebsiteDrafts/` |
+| 问答数据库 | `~/Library/Application Support/AgentShelf/notes.sqlite3` |
+| 应用安装的 GitHub CLI | `~/Library/Application Support/AgentShelf/Tools/gh/bin/gh` |
+| 可重建缓存 | `~/Library/Caches/AgentShelf/` |
+
+网站草稿按来源隔离，包含原文、当前文案和基准版本；保存在本机，写回前不会修改正式来源。应用主动读取用户提供的剪贴板或文本，不自动监控剪贴板。
+
+备份时先关闭应用及 CLI，再复制 Application Support 下的 `AgentShelf` 数据目录。账号绑定等偏好由 macOS UserDefaults 管理，GitHub 凭据仍由 `gh` 管理。
+
+开发时可用 `AGENTSHELF_DATA_DIRECTORY` 指定草稿和数据库目录，用 `AGENTSHELF_CACHE_DIRECTORY` 指定缓存目录；这些变量不替换 macOS 的偏好存储。
+
+## 范围与限制
+
+- 文案 JSON 最大 **1 MiB**；单个预览资源最大 **5 MiB**，合计最多 **32 MiB / 128 个资源**。
+- 仓库和分支目录请求预算各 **20 秒**；网站整体读取预算 **60 秒**；随后网页呈现预算 **12 秒**。界面显示实际阶段和资源完成数量，不承诺网络剩余时间。
+- 问答单次导入最大 **10 MiB**，输入为 UTF-8 文本。
+- 本地文件夹保存后，Git 提交和部署仍需由 Agent 或项目工具继续完成；GitHub 提交成功也不等于网站已上线。
+
+## 开发
+
+```sh
+swift build
+swift test
+```
+
+应用、CLI 共用业务模块：`AgentShelfCore` 处理问答与 SQLite，`AgentShelfWebsite` 处理文案、草稿、本地来源和预览适配，`AgentShelfGitHub` 处理认证、GitHub 来源与发布查询。界面使用 SwiftUI、AppKit 和 WKWebView。
+
+应用图标主文件为 [`assets/app-icon-v1.png`](assets/app-icon-v1.png)，打包时由 `scripts/make-icon.swift` 生成标准尺寸和 ICNS。提交修改前请运行相关测试，避免将个人数据、凭据、缓存或构建产物加入版本库。
+
+## 许可证
+
+本项目代码按 **GNU General Public License v3.0 only（GPL-3.0-only）** 分发。详见 [LICENSE](LICENSE)。
+
+Copyright (C) 2026 dev-zy23。
