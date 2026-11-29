@@ -8,8 +8,9 @@ final class AppCoordinator: NSObject, NSWindowDelegate {
     weak var model: AppModel?
     var openMain: (() -> Void)?
     private var panel: NSPanel?
-    var captureHasContent = false
-    var captureSaving = false
+    private var captureSession: CaptureSession?
+    var captureHasContent: Bool { captureSession?.hasUnsavedContent ?? false }
+    var captureSaving: Bool { captureSession?.saving ?? false }
     var mainHasChanges = false
     var discardMainDraft: (() -> Void)?
     private var mainGuard: MainWindowDelegate?
@@ -51,28 +52,64 @@ final class AppCoordinator: NSObject, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === panel else { return true }
         guard !captureSaving else { return false }
-        return !captureHasContent || confirmDiscard("有未保存的问答", detail: "放弃保存面板中的内容？")
+        return !captureHasContent || confirmDiscard("有未保存的收藏内容", detail: "放弃保存面板中的内容？")
     }
 
-    func captureClipboard() { showCapture(text: NSPasteboard.general.string(forType: .string) ?? "") }
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === panel else { return }
+        captureSession = nil
+        panel = nil
+    }
+
+    func captureClipboard() {
+        let text = NSPasteboard.general.string(forType: .string) ?? ""
+        if let panel, panel.isVisible, let session = captureSession {
+            // After "save and continue", fill the now-empty body. If this is an
+            // append panel, retain that exact record instead of creating a note.
+            session.receiveClipboard(text)
+            bringCaptureForward(panel)
+        } else { showCapture(text: text) }
+    }
 
     func showCapture(text: String, suggestedTitle: String = "", appendTo: String? = nil) {
         guard let model else { return }
-        // A second shortcut keeps an in-progress draft intact.
-        if let panel, panel.isVisible { panel.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); return }
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 680, height: 540), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        panel.title = appendTo == nil ? "保存问答" : "追加后续问答"
+        if let panel, panel.isVisible, let session = captureSession {
+            bringCaptureForward(panel)
+            switch session.reuseDecision(text: text, title: suggestedTitle, appendTo: appendTo) {
+            case .keep: return
+            case .replace: break
+            case .confirmReplacement:
+                let action = appendTo == nil ? "新收藏" : "所选记录的追加面板"
+                guard confirmDiscard("保存面板中有未保存的内容", detail: "放弃当前内容并打开\(action)？") else { return }
+            }
+            configureCapture(panel, model: model, text: text, title: suggestedTitle, appendTo: appendTo)
+            return
+        }
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 720, height: 560), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         panel.delegate = self
-        captureHasContent = !text.isEmpty || !suggestedTitle.isEmpty
-        captureSaving = false
         panel.level = .floating
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-        panel.contentView = NSHostingView(rootView: CaptureView(model: model, initialText: text, suggestedTitle: suggestedTitle, appendTo: appendTo, close: { [weak panel] in panel?.close() }))
-        panel.minSize = NSSize(width: 500, height: 400)
+        configureCapture(panel, model: model, text: text, title: suggestedTitle, appendTo: appendTo)
+        panel.minSize = NSSize(width: 620, height: 440)
         self.panel = panel
         panel.center()
+        bringCaptureForward(panel)
+    }
+
+    private func configureCapture(_ panel: NSPanel, model: AppModel, text: String, title: String, appendTo: String?) {
+        let appendTitle = appendTo.flatMap { id in
+            model.current?.id == id ? model.current?.title : model.notes.first(where: { $0.id == id })?.title
+        }
+        let session = CaptureSession(text: text, title: title, appendTo: appendTo, appendTitle: appendTitle)
+        captureSession = session
+        panel.title = appendTo == nil ? "新收藏" : "追加内容"
+        panel.contentView = NSHostingView(rootView: CaptureView(model: model, session: session, close: { [weak panel] in panel?.close() }))
+    }
+
+    private func bringCaptureForward(_ panel: NSPanel) {
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
     }

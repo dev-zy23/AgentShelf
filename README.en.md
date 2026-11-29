@@ -5,12 +5,12 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">Edit your website in place. Hand the draft to your agent.</p>
-<p align="center"><strong>0.1.1 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.2.0 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 
 AgentShelf is a native Mac editor for website copy. Connect a GitHub repository and branch, or open a local website folder, edit text on the page, and save a local draft. Review and write the changes back yourself, or hand them to an agent for committing and publishing. A menu bar entry and a Q&A archive are also included. The current interface is in Simplified Chinese.
 
-**0.1.1 fix**: read-only GET requests retry at most once after a transient network or GitHub service failure within the original total deadline; writes are never retried automatically, and generic request failures no longer suggest that authentication has expired.
+**New in 0.2.0**: the Q&A archive now has a collection directory and a default reading view, with a Markdown subset, plain-text mode, centralized actions, context menus and repeated paste-and-append. Existing notes, export formats and website drafts remain compatible.
 
 ## Features
 
@@ -19,7 +19,7 @@ AgentShelf is a native Mac editor for website copy. Connect a GitHub repository 
 - **Local drafts**: automatic and manual saving, before/after comparisons, and version conflict checks; saving a draft is separate from updating the source.
 - **Full-screen website view**: hide sidebars and app toolbars while keeping floating edit, save and exit controls.
 - **Agent CLI**: read the same drafts, inspect their sources and changes, submit copy, and check publishing status.
-- **Q&A archive**: explicitly save the clipboard, a file or standard input; search, edit, append follow-ups, and export Markdown context. The CLI also supports recent GitHub commits and specific SHAs.
+- **Q&A archive**: paste into the collection directory, read with optional plain-text mode, search, copy, edit, append follow-ups, and export Markdown context. The CLI also saves notes from files or standard input and supports recent GitHub commits and specific SHAs.
 
 ## Build from source
 
@@ -38,7 +38,7 @@ The script builds for the current Mac's architecture and writes these artifacts 
 | --- | --- |
 | `AgentShelf.app` | Native app, including `Contents/Helpers/agentshelf` |
 | `agentshelf` | Standalone CLI for terminals, scripts and agents |
-| `AgentShelf-0.1.1-macOS-<architecture>.zip` | App archive generated with `--zip` |
+| `AgentShelf-0.2.0-macOS-<architecture>.zip` | App archive generated with `--zip` |
 
 Local build artifacts use ad-hoc signing. The script does not perform Developer ID signing or Apple notarization.
 
@@ -59,6 +59,20 @@ Press **⇧⌘F** for a full-screen website preview. Floating controls let you c
 AgentShelf accesses the GitHub API through [GitHub CLI](https://cli.github.com/). It can reuse an existing `gh` login, or display a device code and open GitHub's official authorization page.
 
 If `gh` is missing, the app asks before installing it. After confirmation, it downloads the official release, verifies its SHA256 checksum, and installs it in the app's own tools directory. No administrator access or global `PATH` change is required. Credentials remain managed by `gh`; disconnecting the app does not log out of `gh`. A Git SSH key alone does not provide API authentication.
+
+The 0.1.1 network fix is included: read-only GET requests retry at most once after a transient network or GitHub service failure within the original total deadline. Writes are never retried automatically, and generic request failures no longer suggest that authentication has expired.
+
+### Q&A collection
+
+1. Copy an agent answer, code or website text, open **问答记录** (Q&A archive), and click **粘贴收藏** (Paste into collection) at the top of the middle directory. **⌃⌥S** also opens the capture panel. Search covers titles, original text and follow-ups; the directory's More menu can create a blank note or import a file.
+2. Selecting a note opens its reading view on the right. The original text and all follow-ups share one scrolling area. The top actions are **复制内容** (Copy content), which copies the original and all follow-ups, **追加内容** (Append content), and **编辑** (Edit).
+3. **更多** (More) offers agent context copying, Markdown export, reload, deletion and **显示纯文本原文** (Show plain-text original). Context menus in both the directory and reading area offer copying, paste-and-append, pasting a new note and deletion.
+4. While editing, use **⌘V** or the native context menu to paste; select text and press **Delete** to remove it. With unsaved changes, the append action becomes **保存并追加…** (Save and append), saving successfully before opening the append panel.
+5. In the capture panel, **粘贴到正文末尾** adds the clipboard at the end. Choose **保存并关闭 / 保存并继续** (Save and close / Save and continue), or **追加并关闭 / 追加并继续** (Append and close / Append and continue). Continue clears the panel. Pressing **⌃⌥S** again reads the new clipboard while keeping the current append destination. Existing panel text is preserved with a notice rather than overwritten automatically.
+
+Titles and source URLs can be added later. The source field is collapsed by default and optional. Saving a note does not locate its original agent chat automatically or require a conversation link. Q&A action notices occupy a fixed area below the directory search field and disappear after about four seconds without covering the text.
+
+Reading supports a Markdown subset: headings, lists, inline styles and HTTP(S) links, and backtick or tilde code fences. Full Markdown rendering is not guaranteed. Code blocks preserve newlines and indentation and include a copy action; switch to plain text for a literal reading view. Rendering never rewrites stored text. Editing, copying and exporting continue to use the original text.
 
 ## Supported websites
 

@@ -20,20 +20,35 @@ final class AppModel: ObservableObject {
     @Published var noteLoading = false
     @Published var hasMore = false
     @Published var errorMessage: String?
-    @Published var notice: String?
+    @Published var notice: String? {
+        didSet {
+            noticeTask?.cancel()
+            guard notice != nil else { return }
+            noticeTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(4)) }
+                catch { return }
+                self?.notice = nil
+            }
+        }
+    }
     @Published var hotkeyMessage: String?
     let store: NoteStore?
     let githubBrowser = GitHubBrowserModel()
     let websiteEditor = WebsiteEditorModel()
+    var notesHaveUnsavedChanges = false
+    private var noticeTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var noteGeneration = 0
     private var listGeneration = 0
     private let pageSize = 200
     private var listLoading = false
 
-    init() {
-        do { store = try NoteStore() }
-        catch { store = nil; errorMessage = error.localizedDescription }
+    init(store: NoteStore? = nil) {
+        if let store { self.store = store }
+        else {
+            do { self.store = try NoteStore() }
+            catch { self.store = nil; errorMessage = error.localizedDescription }
+        }
     }
 
     func searchChanged() {
@@ -75,7 +90,7 @@ final class AppModel: ObservableObject {
     func selectNote(_ id: String?) async {
         noteGeneration += 1
         let generation = noteGeneration
-        current = nil
+        if current?.id != id { current = nil }
         guard let id, let store else { noteLoading = false; return }
         noteLoading = true
         do {
@@ -86,14 +101,24 @@ final class AppModel: ObservableObject {
         if generation == noteGeneration { noteLoading = false }
     }
 
-    func create(body: String, title: String?, source: String?, appendTo: String? = nil) async throws {
+    @discardableResult
+    func create(body: String, title: String?, source: String?, appendTo: String? = nil) async throws -> NoteRecord {
         guard let store else { throw AppFailure.storageUnavailable }
+        let initialSelection = selectedIDs
         let record: NoteRecord
         if let appendTo { record = try await store.append(id: appendTo, body: body, sourceURL: source) }
         else { record = try await store.create(body: body, title: title, sourceURL: source) }
+        let maySelectNew = appendTo == nil && !notesHaveUnsavedChanges && selectedIDs == initialSelection
+        if maySelectNew { search = "" }
         await reloadNotes()
-        if current?.id == record.id { current = record }
-        notice = appendTo == nil ? "已保存问答" : "已追加后续问答"
+        if maySelectNew, !notesHaveUnsavedChanges, selectedIDs == initialSelection {
+            selectedIDs = [record.id]
+            await selectNote(record.id)
+        } else if current?.id == record.id, !notesHaveUnsavedChanges {
+            current = record
+        }
+        notice = appendTo == nil ? "已收藏" : "已追加内容"
+        return record
     }
 
     func save(_ note: NoteRecord, title: String, body: String, source: String) async throws {
@@ -105,13 +130,36 @@ final class AppModel: ObservableObject {
     }
 
     func deleteCurrent() async {
-        guard let current, let store else { return }
+        guard let current else { return }
+        await delete(ids: [current.id])
+    }
+
+    func delete(ids: Set<String>) async {
+        guard !ids.isEmpty, let store else { return }
         do {
-            try await store.delete(id: current.id)
-            selectedIDs.remove(current.id)
-            self.current = nil
+            for id in ids.sorted() {
+                try await store.delete(id: id)
+                selectedIDs.remove(id)
+                if current?.id == id { current = nil }
+            }
             await reloadNotes()
+            if selectedIDs.isEmpty, let first = notes.first {
+                selectedIDs = [first.id]
+                await selectNote(first.id)
+            }
+            notice = "已删除 \(ids.count) 条收藏"
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    func copyContent(_ record: NoteRecord) {
+        let parts = [record.body] + record.followUps.map(\.body)
+        copyText(parts.joined(separator: "\n\n"), notice: "已复制全部内容")
+    }
+
+    func copyText(_ text: String, notice: String = "已复制原文") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        self.notice = notice
     }
 
     func markdown(ids: Set<String>) async throws -> String {
@@ -123,23 +171,29 @@ final class AppModel: ObservableObject {
     }
 
     func copySelected() async {
+        await copyContext(ids: selectedIDs)
+    }
+
+    func copyContext(ids: Set<String>) async {
         do {
-            let text = try await markdown(ids: selectedIDs)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-            notice = "已复制 \(selectedIDs.count) 条记录的 Markdown 上下文"
+            let text = try await markdown(ids: ids)
+            copyText(text, notice: "已复制 \(ids.count) 条收藏，可粘贴给 Agent")
         } catch { errorMessage = error.localizedDescription }
     }
 
     func exportSelected() async {
+        await export(ids: selectedIDs)
+    }
+
+    func export(ids: Set<String>) async {
         do {
-            let text = try await markdown(ids: selectedIDs)
+            let text = try await markdown(ids: ids)
             let panel = NSSavePanel()
             panel.nameFieldStringValue = "Agent上下文.md"
             panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
             guard panel.runModal() == .OK, let url = panel.url else { return }
             try text.write(to: url, atomically: true, encoding: .utf8)
-            notice = "已导出 \(selectedIDs.count) 条记录"
+            notice = "已导出 \(ids.count) 条收藏"
         } catch { errorMessage = error.localizedDescription }
     }
 
