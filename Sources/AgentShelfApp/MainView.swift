@@ -143,6 +143,7 @@ struct MainView: View {
     }
 
     private var notesList: some View {
+        ScrollViewReader { proxy in
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
@@ -183,7 +184,7 @@ struct MainView: View {
                                 Spacer()
                                 if note.followUpCount > 0 { Label("\(note.followUpCount)", systemImage: "bubble.left.and.bubble.right") }
                             }.font(.caption2).foregroundStyle(.black)
-                        }.padding(.vertical, 7).tag(note.id)
+                        }.padding(.vertical, 7).tag(note.id).id(note.id)
                             .contextMenu {
                                 Button("复制内容", systemImage: "doc.on.doc") { Task { if let record = try? await model.store?.record(id: note.id) { model.copyContent(record) } } }
                                 Divider()
@@ -206,8 +207,25 @@ struct MainView: View {
             Button("新建空白收藏…") { AppCoordinator.shared.showCapture(text: "") }
             Button("刷新目录") { Task { await model.reloadNotes() } }
         }
+        .task(id: NoteListRevealTrigger(token: model.noteListReveal?.token, noteIDs: model.notes.map(\.id))) {
+            guard let request = model.noteListReveal else { return }
+            // Let the List apply the saved rows before resolving the new row ID.
+            await Task.yield()
+            guard !Task.isCancelled, model.noteListReveal?.token == request.token,
+                  model.notes.contains(where: { $0.id == request.noteID }) else { return }
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { proxy.scrollTo(request.noteID, anchor: .top) }
+            model.acknowledgeNoteListReveal(token: request.token)
+        }
+        }
         .navigationSplitViewColumnWidth(min: 290, ideal: 330, max: 450)
     }
+}
+
+private struct NoteListRevealTrigger: Equatable {
+    let token: UUID?
+    let noteIDs: [String]
 }
 
 private struct NoteCollectionEmptyState: View {

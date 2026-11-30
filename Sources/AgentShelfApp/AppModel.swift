@@ -10,12 +10,22 @@ enum ShelfSection: String, CaseIterable, Identifiable {
     var icon: String { self == .notes ? "text.bubble" : "pencil.and.outline" }
 }
 
+struct NoteListRevealRequest: Equatable, Sendable {
+    let token: UUID
+    let noteID: String
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var section: ShelfSection = .github
     @Published var notes: [NoteSummary] = []
-    @Published var selectedIDs: Set<String> = []
-    @Published var search = ""
+    @Published var selectedIDs: Set<String> = [] {
+        didSet { if selectedIDs != oldValue { noteListReveal = nil } }
+    }
+    @Published var search = "" {
+        didSet { if search != oldValue { noteListReveal = nil } }
+    }
+    @Published private(set) var noteListReveal: NoteListRevealRequest?
     @Published var current: NoteRecord?
     @Published var noteLoading = false
     @Published var hasMore = false
@@ -35,7 +45,9 @@ final class AppModel: ObservableObject {
     let store: NoteStore?
     let githubBrowser: GitHubBrowserModel
     let websiteEditor: WebsiteEditorModel
-    var notesHaveUnsavedChanges = false
+    var notesHaveUnsavedChanges = false {
+        didSet { if notesHaveUnsavedChanges { noteListReveal = nil } }
+    }
     private var noticeTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var noteGeneration = 0
@@ -107,20 +119,55 @@ final class AppModel: ObservableObject {
     func create(body: String, title: String?, source: String?, appendTo: String? = nil) async throws -> NoteRecord {
         guard let store else { throw AppFailure.storageUnavailable }
         let initialSelection = selectedIDs
+        let hadUnsavedChanges = notesHaveUnsavedChanges
         let record: NoteRecord
         if let appendTo { record = try await store.append(id: appendTo, body: body, sourceURL: source) }
         else { record = try await store.create(body: body, title: title, sourceURL: source) }
         let maySelectNew = appendTo == nil && !notesHaveUnsavedChanges && selectedIDs == initialSelection
         if maySelectNew { search = "" }
+        let revealSearch = search
+        var selectedNewRecord = false
         await reloadNotes()
         if maySelectNew, !notesHaveUnsavedChanges, selectedIDs == initialSelection {
             selectedIDs = [record.id]
             await selectNote(record.id)
+            selectedNewRecord = true
         } else if current?.id == record.id, !notesHaveUnsavedChanges {
             current = record
         }
+        if !hadUnsavedChanges, selectedNewRecord || appendTo != nil {
+            let expectedSelection = selectedNewRecord ? Set([record.id]) : initialSelection
+            // A same-ID detail read from MainView may still be pending. New
+            // row positioning needs the saved selection, not a loaded detail.
+            await revealSavedNote(record, selection: expectedSelection, search: revealSearch,
+                requiresCurrentRecord: !selectedNewRecord)
+        }
         notice = appendTo == nil ? "已收藏" : "已追加内容"
         return record
+    }
+
+    func acknowledgeNoteListReveal(token: UUID) {
+        guard noteListReveal?.token == token else { return }
+        noteListReveal = nil
+    }
+
+    private func revealSavedNote(_ record: NoteRecord, selection: Set<String>, search query: String,
+                                 requiresCurrentRecord: Bool = true) async {
+        func stillReadingSavedNote() -> Bool {
+            !notesHaveUnsavedChanges && selectedIDs == selection && selectedIDs.contains(record.id) &&
+                (!requiresCurrentRecord || current?.id == record.id) && search == query
+        }
+        guard stillReadingSavedNote() else { return }
+        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // Use the store's exact search rules rather than duplicating text
+            // normalization. A nonmatching append must not move the directory.
+            guard let store, let matches = try? await store.list(search: query, limit: pageSize + 1),
+                  matches.contains(where: { $0.id == record.id }) else { return }
+        }
+        guard stillReadingSavedNote() else { return }
+        // Another reload may have superseded create's list request. The view
+        // consumes this only once the row is present and mounted.
+        noteListReveal = NoteListRevealRequest(token: UUID(), noteID: record.id)
     }
 
     func save(_ note: NoteRecord, title: String, body: String, source: String) async throws {

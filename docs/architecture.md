@@ -1,4 +1,4 @@
-# AgentShelf 0.1.2 架构
+# AgentShelf 0.1.3 架构
 
 2026-11-30。沿用首个公开版本的 Swift、SwiftUI、AppKit、WKWebView 和系统 SQLite，最低支持 macOS 14。主流程是打开 GitHub 分支或本地网站文件夹，呈现网页、直接编辑文字、保存本机草稿，再由用户或 Agent 写回来源并检查发布。0.1.2 采用目录、默认阅读、显式编辑和连续追加，并整理标准快捷键与手动网站加载；现有数据格式、Markdown 上下文导出与网站草稿保持兼容。
 
@@ -51,6 +51,8 @@ flowchart TD
 `NoteReadingView` 仅负责展示，不持有存储或编辑状态，也不创建自己的垂直滚动容器。`NoteReadingDocument` 先将反引号或波浪号代码围栏与普通内容分离，识别语言标签、更短嵌套围栏和未闭合围栏；代码正文按原始换行、缩进及尾部换行保留，并通过等宽纯文本展示和复制。普通段落、标题和列表使用系统 `AttributedString` 行内 Markdown，通过不滚动的原生 `NSTextView` 排版；同窗左键事件清除其他阅读块及空白位置的选区。GitHub 链接使用本地官方图形附件标识，复制选区时剔除装饰附件，原文、缩进与换行仍不变。移除非 HTTP(S) 链接属性并在打开时再次校验。[Apple 的 Text 属性支持说明](https://developer.apple.com/documentation/swiftui/text/init(_:)-1a4oh)限定了系统渲染范围，因此不承诺完整 Markdown 渲染；纯文本模式直接呈现保存的原文。
 
 `NoteClipboardPolicy` 将主收藏阅读窗口的 ⌘V 路由到新收藏；可编辑输入框、捕获面板及网站区域保留原生 responder 行为。有选区时 ⌘C 复制选区，否则复制整条收藏。`NoteTextEditor` 使用原生文本输入并在粘贴后滚到底部，阅读区在追加段数增加后滚到末尾。提示、日期、摘要及占位文字统一使用黑色。
+
+保存成功且允许切换到新收藏，或更新当前追加目标时，`AppModel` 发出带独立 token 的目录定位请求。`MainView` 等待列表包含目标行后通过 `ScrollViewReader` 定位到顶部并消费请求；连续更新同一条记录使用新 token，普通刷新、检索和分页不主动改变滚动位置，未保存草稿及用户后续选择保持优先。
 
 目录的标题与摘要由 `NoteTextPresentation` 简化 Markdown 标记和链接源码，长度由界面控制，结果不写回数据库。正文复制、编辑与 `MarkdownExporter` 导出始终读取 `NoteRecord` 原文；渲染结果不参与持久化。SQLite schema 与原文、后续内容、来源字段沿用现有设计，无需数据迁移。
 
