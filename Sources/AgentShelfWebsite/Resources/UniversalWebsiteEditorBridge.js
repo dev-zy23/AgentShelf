@@ -15,7 +15,7 @@
   const history = [], future = [];
   const assetRegistry = new Map(manifest.assets.map(asset => [asset.id, asset]));
   const pendingAssets = new Map();
-  let active = null, panel = null, textarea = null, outline = null, message = null, host = null, typography = null, imageTools = null, imageInput = null;
+  let active = null, panel = null, textarea = null, outline = null, message = null, host = null, typography = null, imageTools = null, imageInput = null, undoButton = null, redoButton = null;
   let lastPosted = serialise(), lastHistoryKey = '', lastHistoryTime = 0, destroyed = false;
   let baseline = serialise();
   const assetBaseURL = config.assetBaseURL || new URL(config.assetRootPath || './', document.baseURI).href;
@@ -34,6 +34,7 @@
     const path = shared.pageForLocation(assetBaseURL, manifest);
     if (!routePaused && path === shared.routePath(config.pagePath)) return true;
     routePaused = true;
+    syncHistoryControls();
     // Keep already-posted old-page edits; do not read a newly rendered DOM into
     // the old page's selection. Native validates/remounts the new route.
     active = null; if (panel) panel.hidden = true; if (outline) outline.hidden = true;
@@ -57,7 +58,14 @@
     return manifest.patches.find(patch => shared.routePath(patch.pagePath) === shared.routePath(config.pagePath) && patchKey(patch.anchor) === patchKey(anchor));
   }
   function retainRegisteredAssets(value) { value.assets = Array.from(assetRegistry.values()); return value; }
+  function syncHistoryControls() {
+    if (!undoButton || !redoButton) return;
+    const unavailable = !editing || destroyed || routePaused;
+    undoButton.disabled = unavailable || history.length === 0;
+    redoButton.disabled = unavailable || future.length === 0;
+  }
   function post() {
+    syncHistoryControls();
     const value = serialise();
     if (value === lastPosted || !editing || destroyed) return;
     lastPosted = value;
@@ -78,6 +86,7 @@
     if (encode(JSON.stringify(manifest, null, 2)) + 2 * keyCount(manifest) + 1 <= (config.maximumManifestBytes || 1024 * 1024)) return true;
     manifest = retainRegisteredAssets(JSON.parse(previous.value)); history.splice(0, history.length, ...previous.history); future.splice(0, future.length, ...previous.future);
     lastHistoryKey = previous.key; lastHistoryTime = previous.time;
+    syncHistoryControls();
     message.textContent = '本页修改已达到草稿大小上限'; return false;
   }
   function currentValue() {
@@ -166,7 +175,7 @@
     textarea.hidden = !textEnabled; typography.hidden = !canTypography || isImage; imageTools.hidden = !isImage;
     textarea.value = currentValue(); message.textContent = isImage ? '支持 PNG、JPEG、WebP；图片框和替代文字保持原样' : (textEnabled ? '修改自动保留；字体和样式作用于此文字所在元素' : '字体和样式作用于此文字所在元素'); panel.hidden = false; syncTypography(); reposition();
     if (textEnabled) { textarea.focus(); textarea.setSelectionRange(textarea.value.length, textarea.value.length); }
-    lastHistoryKey = ''; return true;
+    lastHistoryKey = ''; syncHistoryControls(); return true;
   }
   function textAtEvent(event) {
     const range = document.caretRangeFromPoint?.(event.clientX, event.clientY);
@@ -208,6 +217,8 @@
   function requestImage(dataURL) {
     if (!checkRoute() || !canImages || !active?.isImage || !imageData(dataURL)) { if (message) message.textContent = '请选择不超过 5 MiB 的 PNG、JPEG 或 WebP 图片'; return null; }
     if (pendingAssets.size >= 8) { message.textContent = '请等待正在导入的图片'; return null; }
+    const current = runtime.discoverImages().find(item => item.node === active.node);
+    if (!current || patchKey(current.anchor) !== patchKey(active.anchor)) { message.textContent = '图片内容已变化，请重新选择后替换'; return null; }
     const requestID = uuid();
     pendingAssets.set(requestID, { anchor: JSON.parse(JSON.stringify(active.anchor)), node: active.node, token: active.token, pagePath: config.pagePath });
     active.latestImageRequest = requestID; message.textContent = '正在验证并导入图片…';
@@ -238,6 +249,8 @@
     // Native has already registered this descriptor. Keep that registry even if
     // the user's selection has moved, but never apply a stale replacement.
     if (!checkRoute() || !active?.isImage || active.token !== request.token || active.latestImageRequest !== requestID || active.node !== request.node || !request.node.isConnected || patchKey(active.anchor) !== patchKey(request.anchor)) return false;
+    const current = runtime.discoverImages().find(item => item.node === request.node);
+    if (!current || patchKey(current.anchor) !== patchKey(request.anchor)) { message.textContent = '图片已切换，未替换当前图片'; return false; }
     const saved = checkpointState(); lastHistoryKey = ''; checkpoint('image:' + patchKey(request.anchor));
     let patch = existingPatch(request.anchor);
     if (!patch) { patch = { id: uuid(), pagePath: request.pagePath, anchor: request.anchor }; manifest.patches.push(patch); }
@@ -254,12 +267,23 @@
   function undo() {
     if (!checkRoute() || !editing || !history.length) return false;
     future.push(serialise()); manifest = retainRegisteredAssets(JSON.parse(history.pop())); lastHistoryKey = ''; runtime.setDocument(manifest);
-    if (active) { textarea.value = currentValue(); syncTypography(); } post(); return true;
+    if (active) { textarea.value = currentValue(); syncTypography(); } message.textContent = '已撤销上一步修改'; post(); reposition(); return true;
   }
   function redo() {
     if (!checkRoute() || !editing || !future.length) return false;
     history.push(serialise()); manifest = retainRegisteredAssets(JSON.parse(future.pop())); lastHistoryKey = ''; runtime.setDocument(manifest);
-    if (active) { textarea.value = currentValue(); syncTypography(); } post(); return true;
+    if (active) { textarea.value = currentValue(); syncTypography(); } message.textContent = '已重做上一步修改'; post(); reposition(); return true;
+  }
+  function historyKeydown(event) {
+    if (!editing || destroyed || event.isComposing) return;
+    const inside = host && event.composedPath().includes(host);
+    if (event.key === 'Escape' && inside && active) { close(); event.preventDefault(); event.stopImmediatePropagation(); return; }
+    if (!(event.metaKey || event.ctrlKey) || event.altKey || (event.key || '').toLowerCase() !== 'z') return;
+    const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+    if (!inside && target?.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])')) return;
+    if (!(event.shiftKey ? future.length : history.length) || !checkRoute()) return;
+    event.preventDefault(); event.stopImmediatePropagation();
+    event.shiftKey ? redo() : undo();
   }
   function install() {
     if (!editing || destroyed) return;
@@ -269,6 +293,12 @@
     // Static chrome only: website/user text is assigned via textarea.value.
     shadow.innerHTML = `<style>:host{all:initial;font:13px -apple-system,BlinkMacSystemFont,sans-serif;color:#111}*{box-sizing:border-box}input::placeholder{color:#111;opacity:1}[hidden]{display:none!important}.outline{position:fixed;border:2px solid #087ea4;border-radius:3px;pointer-events:none}.panel{position:fixed;pointer-events:auto;background:white;border:1px solid #b7c1c8;border-radius:10px;padding:12px;box-shadow:0 8px 28px #0003;max-height:calc(100vh - 24px);overflow:auto}.head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-weight:600}button,select,input{font:inherit;color:#111;background:#f2f5f7;border:1px solid #a8b0b8;border-radius:5px;padding:4px 6px}button{cursor:pointer}textarea{display:block;width:100%;min-height:110px;resize:vertical;color:#111;background:white;font:14px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;padding:8px;border:1px solid #8a959e;border-radius:5px;white-space:pre-wrap}.typography{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}.typography label{display:flex;flex-direction:column;gap:3px}.typography input,.typography select{width:100%;min-height:28px}.message{margin-top:8px;line-height:1.4;color:#111}</style><div class="outline" hidden></div><section class="panel" hidden aria-label="AgentShelf 文字编辑"><div class="head"><span>编辑文字与样式</span><button type="button">完成</button></div><textarea aria-label="文字内容" spellcheck="true"></textarea><div class="typography" hidden><label>字体<select data-property="font"><option value="">原字体</option><option value="system">系统字体</option><option value="sansSerif">无衬线</option><option value="serif">衬线</option><option value="monospace">等宽</option></select></label><label>字号（px）<input data-property="fontSize" type="number" min="8" max="200" step="1" placeholder="原字号"></label><label>文字颜色<input data-property="color" type="color" value="#111111"></label><label>对齐<select data-property="alignment"><option value="">原对齐</option><option value="left">左对齐</option><option value="center">居中</option><option value="right">右对齐</option><option value="justify">两端对齐</option></select></label><label>粗细<select data-property="weight"><option value="">原粗细</option><option value="100">100</option><option value="200">200</option><option value="300">300</option><option value="400">400 正常</option><option value="500">500</option><option value="600">600</option><option value="700">700 粗体</option><option value="800">800</option><option value="900">900</option></select></label></div><div class="message" role="status"></div></section>`;
     panel = shadow.querySelector('.panel'); textarea = shadow.querySelector('textarea'); outline = shadow.querySelector('.outline'); message = shadow.querySelector('.message'); typography = shadow.querySelector('.typography');
+    shadow.querySelector('style').textContent += '.history-actions{display:flex;gap:4px}.head{gap:8px}button:disabled{cursor:default;opacity:.45}';
+    const doneButton = shadow.querySelector('.head > button'), actions = document.createElement('div'); actions.className = 'history-actions';
+    actions.innerHTML = '<button type="button" data-history="undo" title="撤销上一步修改（⌘Z）">撤销</button><button type="button" data-history="redo" title="重做上一步修改（⇧⌘Z）">重做</button>';
+    undoButton = actions.querySelector('[data-history="undo"]'); redoButton = actions.querySelector('[data-history="redo"]');
+    undoButton.addEventListener('click', undo); redoButton.addEventListener('click', redo); doneButton.addEventListener('click', close);
+    shadow.querySelector('.head').append(actions); actions.append(doneButton); syncHistoryControls();
     imageTools = document.createElement('div'); imageTools.hidden = true;
     imageTools.innerHTML = '<button type="button">替换图片…</button><input type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" hidden>';
     imageInput = imageTools.querySelector('input'); imageTools.querySelector('button').addEventListener('click', () => imageInput.click()); imageInput.addEventListener('change', readImage);
@@ -276,23 +306,19 @@
     shadow.querySelector('.head span').textContent = canTypography ? '编辑文字与样式' : '编辑文字';
     typography.addEventListener('input', styleInput);
     textarea.addEventListener('input', input);
-    textarea.addEventListener('keydown', event => {
-      if (event.key === 'Escape') { close(); event.preventDefault(); }
-      else if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'z') { event.preventDefault(); event.shiftKey ? redo() : undo(); }
-      event.stopPropagation();
-    });
-    shadow.querySelector('button').addEventListener('click', close);
+    shadow.addEventListener('keydown', event => event.stopPropagation());
     document.documentElement.append(host);
     document.addEventListener('dblclick', handleDoubleClick, true);
     document.addEventListener('click', selectLegacyStyle, true);
     document.addEventListener('click', selectLinkText, true);
     document.addEventListener('click', selectImage, true);
     document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('keydown', historyKeydown, true);
     window.addEventListener('scroll', reposition, true); window.addEventListener('resize', reposition);
   }
   function outside(event) { if (active && !event.composedPath().includes(host)) close(); }
   const api = Object.freeze({
-    collect() { if (!checkRoute() || !editing) return []; if (active) input(); const value = serialise(); return value === baseline ? [] : [{ id: '/__universal/document', value, nonce: config.nonce }]; },
+    collect(includeBaseline = false) { if (!checkRoute() || !editing) return []; if (active) input(); const value = serialise(); return !includeBaseline && value === baseline ? [] : [{ id: '/__universal/document', value, nonce: config.nonce }]; },
     discover() { return runtime.discoverText().map(({ anchor, value, rect }) => ({ anchor, value, rect })); },
     discoverImages() { return runtime.discoverImages().map(({ anchor, src, alt }) => ({ anchor, src, alt })); },
     select(anchor) {
@@ -310,12 +336,12 @@
     capabilities() { return { text: canText, typography: canTypography, images: canImages }; },
     status() { return runtime.status(); },
     // Native uses this after accepting/undoing an independently validated model.
-    replaceDocument(value) { close(); for (const asset of value.assets) assetRegistry.set(asset.id, asset); manifest = retainRegisteredAssets(JSON.parse(JSON.stringify(value))); history.length = 0; future.length = 0; lastHistoryKey = ''; lastPosted = serialise(); baseline = serialise(); runtime.setDocument(manifest); },
+    replaceDocument(value) { close(); for (const asset of value.assets) assetRegistry.set(asset.id, asset); manifest = retainRegisteredAssets(JSON.parse(JSON.stringify(value))); history.length = 0; future.length = 0; lastHistoryKey = ''; lastPosted = serialise(); baseline = serialise(); runtime.setDocument(manifest); syncHistoryControls(); },
     destroy() {
-      close(); destroyed = true; runtime.destroy(); host?.remove();
+      close(); destroyed = true; syncHistoryControls(); runtime.destroy(); host?.remove();
       clearInterval(routeTimer); window.removeEventListener('hashchange', checkRoute); window.removeEventListener('popstate', checkRoute);
       pendingAssets.clear();
-      document.removeEventListener('dblclick', handleDoubleClick, true); document.removeEventListener('click', selectLegacyStyle, true); document.removeEventListener('click', selectLinkText, true); document.removeEventListener('click', selectImage, true); document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('dblclick', handleDoubleClick, true); document.removeEventListener('click', selectLegacyStyle, true); document.removeEventListener('click', selectLinkText, true); document.removeEventListener('click', selectImage, true); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', historyKeydown, true);
       window.removeEventListener('scroll', reposition, true); window.removeEventListener('resize', reposition);
     }
   });

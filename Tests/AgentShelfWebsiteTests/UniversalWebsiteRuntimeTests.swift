@@ -154,6 +154,29 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
         XCTAssertEqual((result["patches"] as? [[String: Any]])?.first?["text"] as? String, "最后的修改")
     }
 
+    func testFullCollectIncludesInitialAndUndoneBaselineWithoutResettingHistoryOrSelection() async throws {
+        let session = try await load(html: staticHTML, manifest: manifest())
+        defer { session.close() }
+        let initialDefault = try await collect(session)
+        XCTAssertTrue(initialDefault.isEmpty)
+        let initialFull = try await session.client("return window.__agentShelfUniversalEditor.collect(true);") as? [[String: Any]]
+        XCTAssertEqual(initialFull?.count, 1)
+        XCTAssertEqual(initialFull?.first?["id"] as? String, "/__universal/document")
+        XCTAssertEqual(initialFull?.first?["nonce"] as? String, session.nonce)
+        let initialDocument = try UniversalWebsiteDocument(content: try XCTUnwrap(initialFull?.first?["value"] as? String))
+        XCTAssertTrue(initialDocument.manifest.patches.isEmpty)
+        try await type("已提交后又撤销的标题", selector: "#heading", in: session)
+        _ = try await session.client("return window.__agentShelfUniversalEditor.undo();")
+        let undoneDefault = try await collect(session)
+        XCTAssertTrue(undoneDefault.isEmpty)
+        let undoneFull = try await session.client("return window.__agentShelfEditor.collect(true);") as? [[String: Any]]
+        let undoneDocument = try UniversalWebsiteDocument(content: try XCTUnwrap(undoneFull?.first?["value"] as? String))
+        XCTAssertEqual(undoneFull?.first?["nonce"] as? String, session.nonce)
+        XCTAssertEqual(undoneDocument.manifest, initialDocument.manifest)
+        _ = try await session.client("return window.__agentShelfUniversalEditor.redo();")
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "已提交后又撤销的标题")
+    }
+
     func testReadOnlyPreviewAppliesExistingPatchButHasNoEditingUIOrMessages() async throws {
         let session = try await load(html: staticHTML, manifest: manifest(patches: [patch("#heading", tag: "h1", exact: "独立静态网页", value: "已发布标题")]), editing: false)
         defer { session.close() }
@@ -453,6 +476,94 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
     <a href="#original-link"><picture><source srcset="large.png 2x"><img id="first" src="original.png" srcset="small.png 1x" alt="保留替代文字" width="120" height="80"></picture></a>
     <img id="second" src="original.png" alt="第二张" width="120" height="80"></body></html>
     """#
+    private let dynamicImageHTML = #"""
+    <!doctype html><html><head><meta charset="utf-8"><style>img{width:120px;height:80px;object-fit:cover}</style></head><body>
+    <picture><source srcset="a-large.png 2x"><img id="hero" src="a.png" srcset="a-small.png 1x" width="120" height="80" alt="轮播图"></picture>
+    <script>window.selectImageFixture=(index,mode='all')=>{const name=index===0?'a':'b',image=document.querySelector('#hero'),source=document.querySelector('picture>source');
+    if(mode!=='sourcesOnly')image.setAttribute('src',name+'.png');if(mode!=='srcOnly'){image.setAttribute('srcset',name+'-small.png 1x');source.setAttribute('srcset',name+'-large.png 2x');}};</script>
+    </body></html>
+    """#
+
+    func testReusedImageNodeKeepsSeparateSemanticPatchesReselectionUndoAndColdRuntime() async throws {
+        let a = try imageFixture(), b = try imageFixture(width: 3), replacementA = try imageFixture(width: 5), replacementB = try imageFixture(width: 6), finalA = try imageFixture(width: 7)
+        let resources = imageResources(a: a.data, b: b.data)
+        let session = try await load(html: dynamicImageHTML, manifest: manifest(), images: true, extra: resources)
+        defer { session.close() }
+        let identityA = #"["a.png","a-small.png 1x",["a-large.png 2x"]]"#
+        let identityB = #"["b.png","b-small.png 1x",["b-large.png 2x"]]"#
+        try await replaceImage(replacementA, selector: "#hero", session: session)
+        let appliedAnchor = try await session.client("return window.__agentShelfUniversalEditor.discoverImages()[0].anchor;") as? [String: Any]
+        XCTAssertEqual(appliedAnchor?["exact"] as? String, identityA)
+        _ = try await session.page("window.selectImageFixture(1);return true;")
+        try await replaceImage(replacementB, selector: "#hero", session: session)
+        _ = try await session.page("window.selectImageFixture(0);return true;")
+        try await eventually { try await session.page("return document.querySelector('#hero').getAttribute('src');") as? String == replacementA.dataURL }
+        try await replaceImage(finalA, selector: "#hero", session: session)
+        let edits = try await collect(session), content = try XCTUnwrap(edits.first?["value"] as? String)
+        let document = try UniversalWebsiteDocument(content: content)
+        XCTAssertEqual(document.manifest.patches.count, 2)
+        XCTAssertEqual(document.manifest.patches.first { $0.anchor.exact == identityA }?.imageAsset, finalA.descriptor["id"] as? String)
+        XCTAssertEqual(document.manifest.patches.first { $0.anchor.exact == identityB }?.imageAsset, replacementB.descriptor["id"] as? String)
+        XCTAssertEqual(document.manifest.assets.count, 3)
+        _ = try await session.client("return window.__agentShelfUniversalEditor.undo();")
+        assertEqual(try await session.page("return document.querySelector('#hero').getAttribute('src');") as? String, replacementA.dataURL)
+        _ = try await session.client("return window.__agentShelfUniversalEditor.redo();")
+        assertEqual(try await session.page("return document.querySelector('#hero').getAttribute('src');") as? String, finalA.dataURL)
+        let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any])
+        var coldResources = resources
+        for image in [replacementA, replacementB, finalA] { coldResources[try XCTUnwrap(image.descriptor["path"] as? String)] = image.data }
+        coldResources["agentshelf.design.json"] = Data(content.utf8); coldResources["agentshelf-runtime.js"] = Data(try source("UniversalWebsiteRuntime.js").utf8)
+        let html = dynamicImageHTML.replacingOccurrences(of: "</head>", with: "<script defer src=\"agentshelf-runtime.js\"></script></head>")
+        let reopened = try await load(html: html, manifest: doc, production: true, extra: coldResources)
+        defer { reopened.close() }
+        let finalPath = try XCTUnwrap(finalA.descriptor["path"] as? String), bPath = try XCTUnwrap(replacementB.descriptor["path"] as? String)
+        try await eventually { try await reopened.page("return document.querySelector('#hero').getAttribute('src').endsWith(path);", arguments: ["path": finalPath]) as? Bool == true }
+        _ = try await reopened.page("window.selectImageFixture(1);return true;")
+        try await eventually { try await reopened.page("return document.querySelector('#hero').getAttribute('src').endsWith(path);", arguments: ["path": bPath]) as? Bool == true }
+        _ = try await reopened.page("window.selectImageFixture(0);return true;")
+        try await eventually { try await reopened.page("return document.querySelector('#hero').getAttribute('src').endsWith(path);", arguments: ["path": finalPath]) as? Bool == true }
+        assertEqual(try await reopened.page("return document.querySelector('#hero').alt;") as? String, "轮播图")
+    }
+
+    func testPartialResponsiveImageChangesNeverRestoreOldSourcesOrPersistPreviewDataAsIdentity() async throws {
+        for mode in ["srcOnly", "sourcesOnly"] {
+            let a = try imageFixture(), b = try imageFixture(width: 3), replacementA = try imageFixture(width: 5), replacementB = try imageFixture(width: 6)
+            let session = try await load(html: dynamicImageHTML, manifest: manifest(), images: true, extra: imageResources(a: a.data, b: b.data))
+            defer { session.close() }
+            try await replaceImage(replacementA, selector: "#hero", session: session)
+            _ = try await session.page("window.selectImageFixture(1,mode);return true;", arguments: ["mode": mode])
+            let anchor = try await session.client("return window.__agentShelfUniversalEditor.discoverImages()[0].anchor;") as? [String: Any]
+            let exact = try XCTUnwrap(anchor?["exact"] as? String)
+            XCTAssertFalse(exact.contains("data:"), "An owned preview fallback must never become a portable source identity")
+            if mode == "srcOnly" {
+                XCTAssertEqual(exact, #"["b.png","",[""]]"#)
+                assertEqual(try await session.page("return document.querySelector('#hero').getAttribute('srcset');") as? String, "")
+                assertEqual(try await session.page("return document.querySelector('source').getAttribute('srcset');") as? String, "")
+            } else {
+                XCTAssertEqual(exact, #"["a.png","b-small.png 1x",["b-large.png 2x"]]"#)
+            }
+            try await replaceImage(replacementB, selector: "#hero", session: session)
+            let edits = try await collect(session), content = try XCTUnwrap(edits.first?["value"] as? String)
+            let document = try UniversalWebsiteDocument(content: content)
+            XCTAssertEqual(document.manifest.patches.count, 2)
+            XCTAssertEqual(document.manifest.patches.first { $0.anchor.exact == exact }?.imageAsset, replacementB.descriptor["id"] as? String)
+        }
+    }
+
+    func testImageReceiptRejectsAutomaticSemanticSwitchEvenWhenDOMNodeAndSelectionTokenStaySame() async throws {
+        let a = try imageFixture(), b = try imageFixture(width: 3), replacement = try imageFixture(width: 8)
+        let session = try await load(html: dynamicImageHTML, manifest: manifest(), images: true, extra: imageResources(a: a.data, b: b.data))
+        defer { session.close() }
+        let request = try await requestImage(replacement.dataURL, selector: "#hero", session: session)
+        _ = try await session.page("window.selectImageFixture(1);return true;")
+        let accepted = try await session.client("return window.__agentShelfUniversalEditor.receiveAsset(requestID,descriptor,dataURL);", arguments: ["requestID": request, "descriptor": replacement.descriptor, "dataURL": replacement.dataURL])
+        XCTAssertEqual(accepted as? Bool, false)
+        let doc = try await collectedManifest(session)
+        XCTAssertTrue((doc["patches"] as? [[String: Any]])?.isEmpty == true)
+        XCTAssertEqual((doc["assets"] as? [[String: Any]])?.count, 1)
+        assertEqual(try await session.page("return document.querySelector('#hero').getAttribute('src');") as? String, "b.png")
+        assertEqual(try await session.page("return document.querySelector('source').getAttribute('srcset');") as? String, "b-large.png 2x")
+    }
 
     func testImageSelectionIsCapabilityGatedAndReadOnlyClicksKeepOriginalLink() async throws {
         let image = try imageFixture(), resources = ["original.png": image.data, "small.png": image.data, "large.png": image.data]
@@ -503,6 +614,84 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
         assertEqual(try await session.page("return document.querySelector('#first').getAttribute('src');") as? String, replacement.dataURL)
         let box = try await session.page("const box=document.querySelector('#first').getBoundingClientRect();return [box.width,box.height];") as? [Double]
         XCTAssertEqual(box, [120, 80])
+    }
+
+    func testImageHistoryButtonsAndFocusedReplaceButtonKeyboardPerformVisibleUndoRedo() async throws {
+        let original = try imageFixture(), replacement = try imageFixture(width: 5, height: 4)
+        let session = try await load(html: imageHTML, manifest: manifest(), images: true,
+            extra: ["original.png": original.data, "small.png": original.data, "large.png": original.data], captureEditorControls: true)
+        defer { session.close() }
+        _ = try await session.client("const editor=window.__agentShelfUniversalEditor;return editor.select(editor.discoverImages().find(item=>item.anchor.selector==='#first').anchor);")
+        var state = try await historyControlState(session)
+        XCTAssertEqual(state["undoDisabled"] as? Bool, true)
+        XCTAssertEqual(state["redoDisabled"] as? Bool, true)
+        try await replaceImage(replacement, selector: "#first", session: session)
+        state = try await historyControlState(session)
+        XCTAssertEqual(state["undoDisabled"] as? Bool, false)
+        XCTAssertEqual(state["redoDisabled"] as? Bool, true)
+        _ = try await session.client("const root=window.fixtureEditorRoots.find(root=>root.host.hasAttribute('data-agentshelf-editor-ui'));root.querySelector('[data-history=undo]').click();return true;")
+        assertEqual(try await session.page("return document.querySelector('#first').getAttribute('src');") as? String, "original.png")
+        state = try await historyControlState(session)
+        XCTAssertEqual(state["undoDisabled"] as? Bool, true)
+        XCTAssertEqual(state["redoDisabled"] as? Bool, false)
+        XCTAssertEqual(state["message"] as? String, "已撤销上一步修改")
+        _ = try await session.client("const root=window.fixtureEditorRoots.find(root=>root.host.hasAttribute('data-agentshelf-editor-ui'));root.querySelector('[data-history=redo]').click();return true;")
+        assertEqual(try await session.page("return document.querySelector('#first').getAttribute('src');") as? String, replacement.dataURL)
+        let keyboardUndo = try await session.client("const root=window.fixtureEditorRoots.find(root=>root.host.hasAttribute('data-agentshelf-editor-ui')),button=root.querySelector('input[type=file]').previousElementSibling;button.focus();return {focused:root.activeElement===button,closed:root.host.shadowRoot===null,unhandled:button.dispatchEvent(new KeyboardEvent('keydown',{key:'z',metaKey:true,bubbles:true,composed:true,cancelable:true}))};") as? [String: Any]
+        XCTAssertEqual(keyboardUndo?["focused"] as? Bool, true)
+        XCTAssertEqual(keyboardUndo?["closed"] as? Bool, true)
+        XCTAssertEqual(keyboardUndo?["unhandled"] as? Bool, false)
+        assertEqual(try await session.page("return document.querySelector('#first').getAttribute('src');") as? String, "original.png")
+        let keyboardRedo = try await session.client("const root=window.fixtureEditorRoots.find(root=>root.host.hasAttribute('data-agentshelf-editor-ui')),button=root.querySelector('input[type=file]').previousElementSibling;return button.dispatchEvent(new KeyboardEvent('keydown',{key:'z',metaKey:true,shiftKey:true,bubbles:true,composed:true,cancelable:true}));")
+        XCTAssertEqual(keyboardRedo as? Bool, false)
+        assertEqual(try await session.page("return document.querySelector('#first').getAttribute('src');") as? String, replacement.dataURL)
+        _ = try await session.client("const root=window.fixtureEditorRoots.find(root=>root.host.hasAttribute('data-agentshelf-editor-ui'));root.querySelector('.history-actions button:last-child').click();return true;")
+        let bodyUndo = try await session.page("return document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'z',metaKey:true,bubbles:true,cancelable:true}));")
+        XCTAssertEqual(bodyUndo as? Bool, false, "Closing the panel must not remove the page's custom history shortcut")
+        assertEqual(try await session.page("return document.querySelector('#first').getAttribute('src');") as? String, "original.png")
+    }
+
+    func testRealTypographyControlAndTextareaKeyboardUndoExactlyOneCustomStep() async throws {
+        let session = try await load(html: staticHTML, manifest: manifest(), typography: true, captureEditorControls: true)
+        defer { session.close() }
+        try await type("保留这条文字修改", selector: "#heading", in: session)
+        _ = try await session.client("const root=window.fixtureEditorRoots.find(root=>root.host.hasAttribute('data-agentshelf-editor-ui')),control=root.querySelector('[data-property=fontSize]');control.focus();control.value='28';control.dispatchEvent(new Event('input',{bubbles:true,composed:true}));return true;")
+        assertEqual(try await session.page("return document.querySelector('#heading').style.fontSize;") as? String, "28px")
+        let undo = try await session.client("const root=window.fixtureEditorRoots.find(root=>root.host.hasAttribute('data-agentshelf-editor-ui')),control=root.querySelector('textarea');control.focus();return control.dispatchEvent(new KeyboardEvent('keydown',{key:'z',metaKey:true,bubbles:true,composed:true,cancelable:true}));")
+        XCTAssertEqual(undo as? Bool, false)
+        assertEqual(try await session.page("return document.querySelector('#heading').style.fontSize;") as? String, "")
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "保留这条文字修改", "Textarea shortcut must not bubble into a second undo handler")
+        var state = try await historyControlState(session)
+        XCTAssertEqual(state["undoDisabled"] as? Bool, false)
+        XCTAssertEqual(state["redoDisabled"] as? Bool, false)
+        let redo = try await session.client("const root=window.fixtureEditorRoots.find(root=>root.host.hasAttribute('data-agentshelf-editor-ui')),control=root.querySelector('[data-property=fontSize]');control.focus();return control.dispatchEvent(new KeyboardEvent('keydown',{key:'z',metaKey:true,shiftKey:true,bubbles:true,composed:true,cancelable:true}));")
+        XCTAssertEqual(redo as? Bool, false)
+        assertEqual(try await session.page("return document.querySelector('#heading').style.fontSize;") as? String, "28px")
+        state = try await historyControlState(session)
+        XCTAssertEqual(state["message"] as? String, "已重做上一步修改")
+        XCTAssertEqual(state["redoDisabled"] as? Bool, true)
+    }
+
+    func testCustomHistoryLeavesLegacyAndOrdinaryInputUndoNativeAndReadOnlyHasNoTools() async throws {
+        let html = #"<!doctype html><html><body><h1 id="heading">通用原文</h1><div id="legacy" data-agentshelf-field="/legacy" contenteditable="plaintext-only">旧字段原文</div><input id="input" value="输入原文"><textarea id="textarea">正文原文</textarea><select id="select"><option>选项</option></select></body></html>"#
+        let session = try await load(html: html, manifest: manifest(), captureEditorControls: true)
+        defer { session.close() }
+        try await type("通用修改", selector: "#heading", in: session)
+        for selector in ["#legacy", "#input", "#textarea", "#select"] {
+            let unhandled = try await session.client("const node=document.querySelector(selector);node.focus();return node.dispatchEvent(new KeyboardEvent('keydown',{key:'z',metaKey:true,bubbles:true,composed:true,cancelable:true}));", arguments: ["selector": selector])
+            XCTAssertEqual(unhandled as? Bool, true, selector + " must retain native undo")
+        }
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "通用修改")
+        let preview = try await load(html: html, manifest: manifest(), editing: false, captureEditorControls: true)
+        defer { preview.close() }
+        let noTools = try await preview.client("return window.fixtureEditorRoots.length===0&&document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'z',metaKey:true,bubbles:true,cancelable:true}));")
+        XCTAssertEqual(noTools as? Bool, true)
+        XCTAssertTrue(preview.harness.messages.isEmpty)
+    }
+
+    private func historyControlState(_ session: Session) async throws -> [String: Any] {
+        let result = try await session.client("const root=window.fixtureEditorRoots.find(root=>root.host.hasAttribute('data-agentshelf-editor-ui'));return {undoDisabled:root.querySelector('[data-history=undo]').disabled,redoDisabled:root.querySelector('[data-history=redo]').disabled,message:root.querySelector('.message').textContent};")
+        return try XCTUnwrap(result as? [String: Any])
     }
 
     func testStaleImageReceiptNeverReplacesAChangedSelectionButRetainsNativeRegistry() async throws {
@@ -558,6 +747,14 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
         let request = try await session.client("const editor=window.__agentShelfUniversalEditor;const item=editor.discoverImages().find(item=>item.anchor.selector===selector);if(!item||!editor.select(item.anchor))return null;return editor.requestImage(dataURL);", arguments: ["selector": selector, "dataURL": dataURL])
         return try XCTUnwrap(request as? String)
     }
+    private func replaceImage(_ image: (data: Data, descriptor: [String: Any], dataURL: String), selector: String, session: Session) async throws {
+        let request = try await requestImage(image.dataURL, selector: selector, session: session)
+        let accepted = try await session.client("return window.__agentShelfUniversalEditor.receiveAsset(requestID,descriptor,dataURL);", arguments: ["requestID": request, "descriptor": image.descriptor, "dataURL": image.dataURL])
+        XCTAssertEqual(accepted as? Bool, true)
+    }
+    private func imageResources(a: Data, b: Data) -> [String: Data] {
+        ["a.png": a, "a-small.png": a, "a-large.png": a, "b.png": b, "b-small.png": b, "b-large.png": b]
+    }
     private func imageFixture(width: Int = 2, height: Int = 2) throws -> (data: Data, descriptor: [String: Any], dataURL: String) {
         let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -575,7 +772,7 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
     }
     private func load(html: String, manifest: [String: Any], editing: Bool = true, production: Bool = false,
                       typography: Bool = false, legacyAlias: Bool = false, images: Bool = false,
-                      entry: String = "index.html", extra: [String: Data] = [:], pagePath: String = "/", initialPath: String? = nil, maximumAssetBytes: Int = 5 * 1024 * 1024, assetRootPath: String = "./") async throws -> Session {
+                      entry: String = "index.html", extra: [String: Data] = [:], pagePath: String = "/", initialPath: String? = nil, maximumAssetBytes: Int = 5 * 1024 * 1024, assetRootPath: String = "./", captureEditorControls: Bool = false) async throws -> Session {
         let loaded = expectation(description: "Independent universal fixture loaded")
         var resources = extra; resources[entry] = Data(html.utf8)
         let url = URL(string: "universal-fixture://preview/" + (initialPath ?? entry))!
@@ -587,6 +784,11 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
         configuration.userContentController.add(harness, contentWorld: .defaultClient, name: "agentShelfEditor")
         let nonce = UUID().uuidString
         if !production {
+            if captureEditorControls {
+                // Retain the real closed root for test interaction without
+                // changing shadow mode or exposing any production test API.
+                configuration.userContentController.addUserScript(WKUserScript(source: "window.fixtureEditorRoots=[];const fixtureAttachShadow=Element.prototype.attachShadow;Element.prototype.attachShadow=function(options){const root=fixtureAttachShadow.call(this,options);window.fixtureEditorRoots.push(root);return root;};", injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
+            }
             let data = try JSONSerialization.data(withJSONObject: ["nonce": nonce, "pagePath": pagePath, "document": manifest, "editing": editing, "routeMode": legacyAlias ? "declared" : "location", "maximumAssetBytes": maximumAssetBytes, "assetRootPath": assetRootPath, "capabilities": ["text": true, "typography": typography, "images": images]], options: [.sortedKeys])
             let config = String(decoding: data, as: UTF8.self)
             let bridge = try source("UniversalWebsiteEditorBridge.js").replacingOccurrences(of: "__AGENTSHELF_UNIVERSAL_CONFIG__", with: config)

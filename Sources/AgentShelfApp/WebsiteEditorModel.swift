@@ -12,6 +12,16 @@ enum WebsiteSourceChoice: String, CaseIterable, Identifiable {
     var label: String { self == .github ? "GitHub 仓库" : "本地文件夹" }
 }
 
+private enum WebsiteImageImportError: Error, LocalizedError {
+    case registryLimit, previewBudget
+    var errorDescription: String? {
+        switch self {
+        case .registryLimit: return "本次编辑登记的图片已达上限。请先保存草稿，再点“重新读取仓库 / 文件夹”释放未使用的图片登记。"
+        case .previewBudget: return "加入这张图片会超出网站资源预算（32 MiB / 128 个文件）。原图和草稿仍保留，请使用更小的图片或减少项目资源。"
+        }
+    }
+}
+
 @MainActor
 final class WebsiteEditorModel: ObservableObject {
     @Published private(set) var sourceChoice: WebsiteSourceChoice
@@ -619,7 +629,9 @@ final class WebsiteEditorModel: ObservableObject {
         guard let snapshot, let document else { return }
         unresolvedEditCount = 0
         renderNonce = UUID().uuidString
-        preview = try WebsitePreviewBuilder.build(snapshot: snapshot, document: document, pageID: selectedPageID, editing: editing, nonce: renderNonce, assetResources: previewAssets)
+        let paths = Set(document.persistentUniversalManifest.assets.map(\.path))
+        preview = try WebsitePreviewBuilder.build(snapshot: snapshot, document: document, pageID: selectedPageID, editing: editing, nonce: renderNonce,
+            assetResources: previewAssets.filter { paths.contains($0.key) })
         renderID = UUID().uuidString
     }
 
@@ -670,15 +682,31 @@ final class WebsiteEditorModel: ObservableObject {
                   let bytes = Data(base64Encoded: String(dataURL[dataURL.index(after: comma)...])) else { throw WebsiteSourceError.invalidContent }
             let type = String(dataURL[dataURL.index(dataURL.startIndex, offsetBy: 5)..<comma]).replacingOccurrences(of: ";base64", with: "")
             let asset = try await assetStore.importImage(data: bytes, mimeType: type)
-            guard request == generation, nonce == renderNonce, var value = document else { return }
+            guard request == generation, nonce == renderNonce, !terminating, var value = document else { return }
+            let registered = value.universalManifest.assets
+            if !registered.contains(where: { $0.id == asset.id }),
+               registered.count >= WebsiteLimits.resourceCount || registered.reduce(0, { $0 + $1.byteCount }) + asset.byteCount > WebsiteLimits.totalResourceBytes {
+                throw WebsiteImageImportError.registryLimit
+            }
+            var required = snapshot?.resources ?? [:]
+            for prior in value.persistentUniversalManifest.assets {
+                if let cached = previewAssets[prior.path] { required[prior.path] = cached }
+            }
+            required[asset.path] = bytes
+            guard required.count <= WebsiteLimits.resourceCount,
+                  required.values.reduce(0, { $0 + $1.count }) <= WebsiteLimits.totalResourceBytes else { throw WebsiteImageImportError.previewBudget }
             try value.registerUniversalAsset(asset)
             document = value; previewAssets[asset.path] = bytes
             try await webView.deliverUniversalAsset(requestID: requestID, asset: asset, dataURL: dataURL, nonce: nonce)
             try await persistDraft(flush: true)
         } catch {
-            guard request == generation, nonce == renderNonce else { return }
-            self.error = error.localizedDescription
-            await webView.rejectUniversalAsset(requestID: requestID, message: error.localizedDescription, nonce: nonce)
+            guard request == generation, nonce == renderNonce, !terminating else { return }
+            let message: String
+            if error as? WebsiteSourceError == .invalidContent { message = "请选择有效的 PNG、JPEG 或 WebP 静态图片，边长不超过 8192 像素、总计不超过 1600 万像素。原图保持不变。" }
+            else if error as? WebsiteSourceError == .oversized { message = "图片超过 5 MiB 大小限制，原图保持不变。" }
+            else { message = error.localizedDescription }
+            self.error = message
+            await webView.rejectUniversalAsset(requestID: requestID, message: message, nonce: nonce)
         }
     }
 

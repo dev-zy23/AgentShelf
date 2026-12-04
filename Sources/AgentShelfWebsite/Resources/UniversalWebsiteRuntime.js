@@ -70,8 +70,14 @@
       // Count ALL directly contained Text nodes, including indentation/whitespace.
       anchor.textNodeIndex = Array.from(element.childNodes).filter(child => child.nodeType === Node.TEXT_NODE).indexOf(node);
       anchor.exact = node.nodeValue;
-    }
+    } else if (element.localName === 'img') anchor.exact = imageIdentity(element);
     return anchor;
+  }
+  function pictureSources(image) {
+    return image.parentElement?.localName === 'picture' ? Array.from(image.parentElement.children).filter(node => node.localName === 'source') : [];
+  }
+  function imageIdentity(image) {
+    return JSON.stringify([image.getAttribute('src'), image.getAttribute('srcset'), pictureSources(image).map(source => source.getAttribute('srcset'))]);
   }
   function contextFor(node) {
     const siblings = Array.from(node.parentNode.childNodes);
@@ -86,7 +92,10 @@
     if (matches.length !== 1) return { reason: 'ambiguous' };
     const element = matches[0];
     if (!allowedElement(element) || element.localName !== anchor.tag) return { reason: 'changed' };
-    if (anchor.textNodeIndex === undefined) return { element, node: element };
+    if (anchor.textNodeIndex === undefined) {
+      if (element.localName === 'img' && anchor.exact !== undefined && imageIdentity(element) !== anchor.exact) return { reason: 'changed' };
+      return { element, node: element };
+    }
     if (!Number.isInteger(anchor.textNodeIndex) || anchor.textNodeIndex < 0 || typeof anchor.exact !== 'string') return { reason: 'unsupported' };
     const node = Array.from(element.childNodes).filter(child => child.nodeType === Node.TEXT_NODE)[anchor.textNodeIndex];
     if (!node || node.nodeValue !== anchor.exact) return { reason: 'changed' };
@@ -102,6 +111,10 @@
     const imageBoxes = new WeakMap();
     let effects = [], targets = [], documentChanged = true, destroyed = false, scheduled = false, lastStatus = '', conflicts = [];
     const observer = new MutationObserver(() => schedule());
+    function ownsImage(effect) {
+      const sources = pictureSources(effect.node);
+      return imageIdentity(effect.node) === effect.value && sources.length === effect.sources.length && sources.every((source, index) => source === effect.sources[index]);
+    }
     function observe() {
       if (!destroyed && options.observe !== false) observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['id', 'class', 'hidden', 'style', 'src', 'srcset', 'aria-expanded'] });
     }
@@ -116,6 +129,17 @@
         } else if (effect.kind === 'attribute') {
           if (effect.node.getAttribute(effect.name) === effect.value) {
             if (effect.original === null) effect.node.removeAttribute(effect.name); else effect.node.setAttribute(effect.name, effect.original);
+          }
+        } else if (effect.kind === 'image') {
+          // Once the renderer changed the fallback src, never mix our prior
+          // responsive sources into that new image. If only responsive sources
+          // changed, remove the still-owned temporary fallback and preserve each
+          // foreign attribute so discovery never persists a preview data URL.
+          if (effect.node.getAttribute('src') === effect.src) for (const attribute of effect.attributes) {
+            const node = attribute.sourceIndex === undefined ? effect.node : (pictureSources(effect.node).includes(attribute.node) ? attribute.node : pictureSources(effect.node)[attribute.sourceIndex]);
+            if (!node || node.getAttribute(attribute.name) !== attribute.value) continue;
+            if (attribute.original === null) node.removeAttribute(attribute.name);
+            else node.setAttribute(attribute.name, attribute.original);
           }
         } else if (effect.kind === 'insert') effect.node.remove();
       }
@@ -175,6 +199,7 @@
         if (effect.kind === 'text') return effect.node.nodeValue === effect.value;
         if (effect.kind === 'style') return effect.node.style.getPropertyValue(effect.property) === effect.value && effect.node.style.getPropertyPriority(effect.property) === effect.appliedPriority;
         if (effect.kind === 'attribute') return effect.node.getAttribute(effect.name) === effect.value;
+        if (effect.kind === 'image') return ownsImage(effect);
         return true;
       }) && targets.every(target => {
         let nodes; try { nodes = document.querySelectorAll(target.anchor.selector); } catch (_) { return false; }
@@ -204,10 +229,19 @@
             const url = new URL(path, assetBaseURL);
             if (!sameOrigin(url, assetBaseURL) || !/^image\/(png|jpeg|webp)$/i.test(asset.mimeType || '')) { conflicts.push({ id: patch.id, reason: 'unsupported' }); continue; }
             const box = target.element.getBoundingClientRect();
-            if (!imageBoxes.has(target.element) && box.width > 0 && box.height > 0) imageBoxes.set(target.element, box.width + ' / ' + box.height);
-            if (imageBoxes.has(target.element)) setStyle(target.element, 'aspect-ratio', imageBoxes.get(target.element));
-            setAttribute(target.element, 'src', assetPreviews.get(asset.id) || url.href); setAttribute(target.element, 'srcset', '');
-            for (const source of target.element.closest('picture')?.querySelectorAll('source') || []) setAttribute(source, 'srcset', '');
+            if (!imageBoxes.has(target.element)) imageBoxes.set(target.element, new Map());
+            const boxes = imageBoxes.get(target.element), identity = keyFor(patch.anchor);
+            if (!boxes.has(identity) && box.width > 0 && box.height > 0) boxes.set(identity, box.width + ' / ' + box.height);
+            if (boxes.has(identity)) setStyle(target.element, 'aspect-ratio', boxes.get(identity));
+            const sources = pictureSources(target.element), attributes = [
+              { node: target.element, name: 'src', original: target.element.getAttribute('src') },
+              { node: target.element, name: 'srcset', original: target.element.getAttribute('srcset') },
+              ...sources.map((node, sourceIndex) => ({ node, sourceIndex, name: 'srcset', original: node.getAttribute('srcset') }))
+            ];
+            target.element.setAttribute('src', assetPreviews.get(asset.id) || url.href); target.element.setAttribute('srcset', '');
+            for (const source of sources) source.setAttribute('srcset', '');
+            for (const attribute of attributes) attribute.value = attribute.node.getAttribute(attribute.name);
+            effects.push({ kind: 'image', node: target.element, sources, attributes, anchor: clone(patch.anchor), src: target.element.getAttribute('src'), value: imageIdentity(target.element) });
           }
           if (patch.position) {
             if (container?.reason || target.element.parentElement !== container?.element) conflicts.push({ id: patch.id, reason: container?.reason || 'changed' });
@@ -265,7 +299,13 @@
         assetPreviews.set(id, dataURL); documentChanged = true; return true;
       },
       discoverText,
-      discoverImages() { return Array.from(document.images).filter(visible).map(node => ({ node, anchor: anchorFor(node), src: node.currentSrc || node.src, alt: node.alt })); },
+      discoverImages() {
+        if (effects.some(effect => effect.kind === 'image' && !ownsImage(effect))) apply();
+        return Array.from(document.images).filter(visible).map(node => {
+          const effect = effects.find(effect => effect.kind === 'image' && effect.node === node && ownsImage(effect));
+          return { node, anchor: effect ? clone(effect.anchor) : anchorFor(node), src: node.currentSrc || node.src, alt: node.alt };
+        });
+      },
       status() { return clone(conflicts); },
       destroy() { if (destroyed) return; destroyed = true; observer.disconnect(); window.removeEventListener('resize', resize); window.removeEventListener('hashchange', routeChanged); window.removeEventListener('popstate', routeChanged); restore(); }
     });

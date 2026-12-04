@@ -39,9 +39,10 @@ final class WebsiteWebViewController: ObservableObject {
         if !preview.editing { return [] }
         let result = try await webView.callAsyncJavaScript("""
             if (!window.__agentShelfEditor) throw new Error('Editor not ready');
-            const edits=window.__agentShelfEditor.collect();
+            const edits=window.__agentShelfEditor===window.__agentShelfUniversalEditor
+              ? window.__agentShelfUniversalEditor.collect(true) : window.__agentShelfEditor.collect();
             if (window.__agentShelfUniversalEditor && window.__agentShelfUniversalEditor!==window.__agentShelfEditor)
-              edits.push(...window.__agentShelfUniversalEditor.collect());
+              edits.push(...window.__agentShelfUniversalEditor.collect(true));
             return Array.from(new Map(edits.map(edit=>[edit.id,edit])).values());
             """, arguments: [:], in: nil, contentWorld: .defaultClient)
         guard self.webView === webView, isReady, self.preview?.nonce == preview.nonce,

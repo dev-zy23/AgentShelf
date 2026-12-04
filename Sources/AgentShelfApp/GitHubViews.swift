@@ -354,7 +354,7 @@ struct WebsiteCanvasView: View {
             if !isFullscreen {
                 HStack {
                     Image(systemName: editor.editing ? "pencil.tip.crop.circle" : "eye")
-                    Text(editor.editing ? (editor.document?.isUniversal == true ? "双击文字编辑；浮动栏可调整字体、字号和颜色。" : "点击文字框编辑；浮动栏可调整文字样式。") : "当前是浏览预览，点击“编辑文字”即可修改。")
+                    Text(editor.editing ? (editor.document?.isUniversal == true ? "双击文字编辑，点击图片替换；浮动栏可调整样式。" : "点击文字框编辑或点击图片替换；浮动栏可调整文字样式。") : "当前是浏览预览，点击“编辑文字”即可修改。")
                     Spacer()
                     if editor.savingDraft { ProgressView().controlSize(.mini) }
                     else if editor.draftIsCurrent { Text("本机草稿已保存") }

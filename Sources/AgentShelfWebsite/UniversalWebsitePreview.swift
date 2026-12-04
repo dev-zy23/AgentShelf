@@ -3,7 +3,7 @@ import Foundation
 /// Capabilities are introduced as independently verified application updates.
 public enum WebsiteEditorCapabilities {
     public static let typography = true
-    public static let images = false
+    public static let images = true
     public static let positioning = false
     public static let insertion = false
 }

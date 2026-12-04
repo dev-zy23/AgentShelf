@@ -5,18 +5,19 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">Edit your website in place. Hand the draft to your agent.</p>
-<p align="center"><strong>0.1.7 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.1.8 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 
 AgentShelf is a native Mac editor for website copy. Connect a GitHub repository and branch, or open a local website folder, edit text on the page, and save a local draft. Review and write the changes back yourself, or hand them to an agent for committing and publishing. A menu bar entry and a Q&A archive are also included. The current interface is in Simplified Chinese.
 
-**0.1.7 revision**: a floating text toolbar adds font, size, color, weight and alignment. Styles are saved, undone and published with the text, while compatible templates retain their original text editing behavior.
+**0.1.8 revision**: click a page image to replace it with a PNG, JPEG or WebP while preserving its frame and alternative text. Replacement supports undo, draft reopening and bundle publication to either source.
 
 ## Features
 
 - **Edit on the page**: double-click visible website text, or click mapped fields in compatible templates, while preserving the original page structure; switch between editing and preview modes.
 - **Two sources**: select a GitHub account, accessible repository and branch, or open a local project root or `public` folder.
 - **Typography**: select system, sans-serif, serif or monospace fonts; adjust 8–200px size, color, weight and alignment for the selected text's element, with undo / redo.
+- **Replace images**: click a normal page image to select a file. Private originals are deduplicated by digest; drafts hold references. Static PNG/JPEG/WebP only, up to 5 MiB, 8192 pixels per edge / 16 megapixels. CSS backgrounds, Canvas and inline SVG graphics need future adapters.
 - **Local drafts**: automatic and manual saving, before/after comparisons, and version conflict checks; saving a draft is separate from updating the source.
 - **Full-screen website view**: hide sidebars and app toolbars while keeping floating edit, save and exit controls.
 - **Agent CLI**: read the same drafts, inspect their sources and changes, submit copy, and check publishing status.
@@ -40,7 +41,7 @@ The script builds for the current Mac's architecture and writes these artifacts 
 | `AgentShelf.app` | Native app, including `Contents/Helpers/agentshelf` |
 | `agentshelf` | Standalone CLI for terminals, scripts and agents |
 | `AgentShelf_AgentShelfWebsite.bundle` | Website resources for the standalone CLI; keep beside the CLI when moving it |
-| `AgentShelf-0.1.7-macOS-<architecture>.zip` | App archive generated with `--zip` |
+| `AgentShelf-0.1.8-macOS-<architecture>.zip` | App archive generated with `--zip` |
 
 Local build artifacts use ad-hoc signing. The script does not perform Developer ID signing or Apple notarization.
 
@@ -84,6 +85,8 @@ Reading supports a Markdown subset: headings, lists, inline styles and HTTP(S) l
 Ordinary websites load `index.html` from the project root, `public`, `dist`, `build` or `out`, together with local HTML, CSS, JavaScript/ES modules, JSON, images and fonts. Double-click visible DOM text to edit plain text. Framework rerenders are matched again; missing or ambiguous targets are never guessed. Ordinary text in a rendered dropdown can also be edited.
 
 Generic changes use `agentshelf.design.json`. Submission adds `agentshelf-runtime.js` and managed HTML references without serializing the live page over framework source. Existing schema 1 `content.json` templates retain their precise field mappings, with an optional `_agentshelf` design field. Visiting a route alone creates no change. Use **⌘Z / ⇧⌘Z** inside the editor for undo / redo.
+
+The floating editor includes **Undo / Redo** buttons. **⌘Z / ⇧⌘Z** also work while the page or editor is focused, covering text, styles and images. Original website input fields and compatible template text areas retain their native undo behavior.
 
 TSX, Vue single-file components, SSR and projects requiring build tools need runnable static output first. The app does not execute npm, build or server commands. Preview uses a same-origin local snapshot; external CDNs, APIs, iframes and cross-site navigation are blocked. Production CSP remains controlled by the project and is not relaxed for publication. Shadow DOM, Canvas text, cross-origin content and complex runtime structures are not guaranteed; adapters can be added later.
 

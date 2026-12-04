@@ -5,18 +5,19 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">在原网页上改文字，把草稿交给 Agent。</p>
-<p align="center"><strong>0.1.7 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.1.8 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center">简体中文 · <a href="README.en.md">English</a></p>
 
 AgentShelf 是一个原生 Mac 网页文案编辑器。连接 GitHub 仓库分支，或打开本地网站文件夹，在网页中修改文字并保存草稿；随后自行核对并写回来源，或让 Agent 接手提交和发布。菜单栏与问答记录也保留在同一个应用中。当前界面为简体中文。
 
-**0.1.7 修订**：网页文字浮动工具栏支持字体、字号、颜色、字重和对齐；样式与文字一起保存、撤销并写回项目。兼容模板原来的正文编辑方式继续保留。
+**0.1.8 修订**：点击网页图片后可导入 PNG、JPEG 或 WebP 替换，保留图片框和替代文字；支持撤销、草稿重开和两来源整包写回。
 
 ## 功能
 
 - **在页面里编辑**：双击普通网页中的可见文字，或点击兼容模板的文字框编辑，保留原页面结构；可切换编辑和预览模式。
 - **两种来源**：GitHub 账号、可访问仓库与分支选择，以及本地项目根目录、`public`、`dist`、`build` 或 `out` 静态目录。
 - **文字样式**：浮动编辑栏可选系统、无衬线、衬线和等宽字体，调整 8–200px 字号、颜色、字重及对齐；作用于所选文字所在元素，支持撤销 / 重做。
+- **替换图片**：点击普通网页图片后选择新文件；私有原件按摘要去重，草稿只保存引用。图片最大 5 MiB、8192 像素边长 / 1600 万像素，仅支持静态 PNG、JPEG、WebP；CSS 背景图、Canvas 和内嵌 SVG 图形待后续适配。
 - **本机草稿**：自动保存、手动保存、修改前后对比和版本冲突检查；保存草稿与写回正式内容分开进行。
 - **网页全屏**：隐藏侧栏和应用工具栏，保留悬浮编辑、保存与退出操作。
 - **Agent CLI**：读取同一份草稿、核对来源和差异、提交文案并检查发布状态。
@@ -40,7 +41,7 @@ open outputs/AgentShelf.app
 | `AgentShelf.app` | 原生图形应用，含 `Contents/Helpers/agentshelf` |
 | `agentshelf` | 独立 CLI，供终端、脚本与 Agent 调用 |
 | `AgentShelf_AgentShelfWebsite.bundle` | 独立 CLI 的网页资源；移动 CLI 时应一并保留 |
-| `AgentShelf-0.1.7-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
+| `AgentShelf-0.1.8-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
 
 本地构建产物采用 ad-hoc 签名；脚本不执行 Developer ID 签名或 Apple 公证。
 
@@ -84,6 +85,8 @@ AgentShelf 通过 [GitHub CLI](https://cli.github.com/) 访问 GitHub API。可�
 普通网站可读取项目根、`public`、`dist`、`build` 或 `out` 中的 `index.html`，加载同目录的 HTML、CSS、JavaScript/ES module、JSON、图片和字体。双击可见的 DOM 文字编辑，修改仍为纯文本；框架重绘后会重新匹配，找不到或存在歧义时不猜测目标。已渲染的下拉菜单中的普通文字也可编辑。
 
 通用修改存入 `agentshelf.design.json`，提交时增加 `agentshelf-runtime.js` 及 HTML 中的受管理引用，不用页面序列化覆盖框架源码。现有 schema 1 `content.json` 模板保留精准字段映射；其通用设计使用可选 `_agentshelf` 字段。只访问路由、不实际编辑不会产生草稿变更。撤销 / 重做可用编辑框内的 **⌘Z / ⇧⌘Z**。
+
+编辑浮层提供 **撤销 / 重做** 按钮。焦点在网页或编辑浮层时也可用 **⌘Z / ⇧⌘Z**，覆盖文字、样式与图片修改；原站输入框和兼容模板原文区继续使用各自的原生撤销。
 
 TSX、Vue 单文件组件、SSR 或需要构建工具的源码必须先由项目生成可运行的静态产物；应用不会自动执行 npm、构建或服务器命令。预览只使用同源本地快照，外部 CDN、接口、iframe 和跨站跳转被拦截。严格生产 CSP 仍由项目决定，应用不会为发布放宽其安全策略。Shadow DOM、Canvas 内文字、跨域内容和复杂运行时结构不能保证识别，后续可增加适配器。
 
