@@ -45,6 +45,8 @@ public enum WebsitePreviewBuilder {
             guard bytes <= WebsiteLimits.totalResourceBytes else { throw WebsiteSourceError.oversized }
             resources[path] = data
         }
+        let featuredCard = pageID == "home" && hasFeaturedCard(template: template, resources: resources)
+        if featuredCard, editing { pauseFeaturedAutoplay(in: &resources) }
         let content = try document.encodedContent()
         guard content.utf8.count <= WebsiteLimits.contentBytes else { throw WebsiteSourceError.oversized }
         let embedded = "<script type=\"application/json\" id=\"site-content\" data-page=\"\(attribute(pageID))\">\(escapeScriptJSON(content))</script>"
@@ -54,7 +56,11 @@ public enum WebsitePreviewBuilder {
         html.insert(contentsOf: policy, at: head.upperBound)
         resources["index.html"] = Data(html.utf8)
 
-        let fields = document.fields.filter { $0.pageID == nil || $0.pageID == pageID }.compactMap { field -> [String: Any]? in
+        let fields = document.fields.filter { field in
+            field.pageID == nil || field.pageID == pageID ||
+                (featuredCard && field.pageID == "works" && field.entryIndex != nil &&
+                 ["title", "body", "meta"].contains(field.key))
+        }.compactMap { field -> [String: Any]? in
             guard let value = document.value(for: field.id) else { return nil }
             return ["id": field.id, "key": field.key, "label": field.label, "value": value,
                     "pageID": field.pageID as Any? ?? NSNull(), "entryIndex": field.entryIndex as Any? ?? NSNull()]
@@ -68,6 +74,32 @@ public enum WebsitePreviewBuilder {
         return WebsitePreview(html: html, resources: resources, bridgeScript: bridge, pageID: pageID, nonce: nonce,
             editableFieldIDs: Set(fields.compactMap { $0["id"] as? String }),
             pagePaths: Dictionary(uniqueKeysWithValues: document.pages.map { ($0.id, $0.path) }), editing: editing)
+    }
+
+    private static func hasFeaturedCard(template: String, resources: [String: Data]) -> Bool {
+        guard template.contains("recent-name"), template.contains("recent-description"),
+              let data = resources["recent.js"], let script = String(data: data, encoding: .utf8) else { return false }
+        return ["window.showRecent", ".recent-name", ".recent-description", "dataset.position", "aria-current"].allSatisfy(script.contains)
+    }
+
+    /// Adapt only the in-memory preview of the known carousel renderer. Its
+    /// timer is closed over in the page world, so the isolated editing bridge
+    /// cannot stop it directly. Manual navigation keeps using the site's code.
+    private static func pauseFeaturedAutoplay(in resources: inout [String: Data]) {
+        guard let data = resources["recent.js"], var script = String(data: data, encoding: .utf8),
+              script.contains("window.showRecent"), script.contains(".recent-name"), script.contains(".recent-description"),
+              let expression = try? NSRegularExpression(pattern: #"function\s+schedule\s*\(\s*\)\s*\{\s*clearTimeout\(\s*timer\s*\);"#),
+              let callback = try? NSRegularExpression(pattern: #"timer\s*=\s*setTimeout\(\s*next\s*,\s*([0-9]+)\s*\)"#)
+        else { return }
+        let whole = NSRange(script.startIndex..<script.endIndex, in: script)
+        guard expression.numberOfMatches(in: script, range: whole) == 1,
+              callback.numberOfMatches(in: script, range: whole) == 1 else { return }
+        script = callback.stringByReplacingMatches(in: script, range: whole,
+            withTemplate: "timer = setTimeout(() => { if (document.documentElement.dataset.agentshelfEditing !== 'true') next(); }, $1)")
+        guard let match = expression.firstMatch(in: script, range: NSRange(script.startIndex..<script.endIndex, in: script)),
+              let range = Range(match.range, in: script) else { return }
+        script.insert(contentsOf: "\n    if (document.documentElement.dataset.agentshelfEditing === 'true') return;", at: range.upperBound)
+        resources["recent.js"] = Data(script.utf8)
     }
 
     public static func isSafeResourcePath(_ path: String) -> Bool {

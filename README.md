@@ -5,12 +5,12 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">在原网页上改文字，把草稿交给 Agent。</p>
-<p align="center"><strong>0.1.3 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.1.4 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center">简体中文 · <a href="README.en.md">English</a></p>
 
 AgentShelf 是一个原生 Mac 网页文案编辑器。连接 GitHub 仓库分支，或打开本地网站文件夹，在网页中修改文字并保存草稿；随后自行核对并写回来源，或让 Agent 接手提交和发布。菜单栏与问答记录也保留在同一个应用中。当前界面为简体中文。
 
-**0.1.3 修订**：修复粘贴保存后收藏目录停留在旧滚动位置的问题。新收藏保存后立即显示在目录顶部，连续保存及当前收藏追加也会显示更新后的条目；普通刷新保持阅读位置。版本默认只递增修订号。原有问答、导出格式与网站草稿继续使用。
+**0.1.4 修订**：首页“手边的新作”右侧作品展示卡片支持原地修改标题和介绍；切换作品后仍对应各自文案，修改与作品页共用同一份内容。保留现有问答、网站草稿和导出格式。
 
 ## 功能
 
@@ -38,7 +38,7 @@ open outputs/AgentShelf.app
 | --- | --- |
 | `AgentShelf.app` | 原生图形应用，含 `Contents/Helpers/agentshelf` |
 | `agentshelf` | 独立 CLI，供终端、脚本与 Agent 调用 |
-| `AgentShelf-0.1.3-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
+| `AgentShelf-0.1.4-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
 
 本地构建产物采用 ad-hoc 签名；脚本不执行 Developer ID 签名或 Apple 公证。
 

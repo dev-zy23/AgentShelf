@@ -4,7 +4,7 @@ The public repository is `dev-zy23/AgentShelf`. The first public release is `0.1
 
 Follow `docs/architecture.md` for ordinary changes. New projects and architecture-wide redesigns use `architecture-kickoff` first. Product name, version, and Bundle ID are defined by `ProductInfo`.
 
-Work directly on `main` for routine changes. Create a separate branch only when there is a concrete need.
+Work directly on `main`. Do not create branches, tags, or GitHub Releases. Each completed small feature gets its own patch version and ordinary tested commit, then syncs to GitHub.
 
 After each completed change, run the relevant checks and commit the tested result on `main`. Sync completed application changes to the existing GitHub repository; do not leave finished work uncommitted.
 

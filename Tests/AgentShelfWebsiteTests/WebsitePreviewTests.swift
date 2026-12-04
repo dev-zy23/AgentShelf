@@ -62,6 +62,7 @@ final class WebsitePreviewTests: XCTestCase {
         XCTAssertFalse(WebsitePreviewBuilder.contentSecurityPolicy.contains("script-src 'self' 'unsafe-inline'"))
         XCTAssertTrue(preview.editableFieldIDs.contains("/pages/home/title"))
         XCTAssertFalse(preview.editableFieldIDs.contains("/pages/works/entries/0/title"))
+        XCTAssertFalse(preview.editableFieldIDs.contains("/pages/works/entries/0/detail"))
         XCTAssertFalse(preview.editableFieldIDs.contains("/site/version"))
     }
 
