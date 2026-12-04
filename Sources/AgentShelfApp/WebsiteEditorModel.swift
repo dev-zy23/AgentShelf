@@ -4,6 +4,7 @@ import SwiftUI
 import AgentShelfCore
 import AgentShelfWebsite
 import AgentShelfGitHub
+import CryptoKit
 
 enum WebsiteSourceChoice: String, CaseIterable, Identifiable {
     case github, folder
@@ -31,6 +32,7 @@ final class WebsiteEditorModel: ObservableObject {
     @Published private(set) var publication: WebsitePublicationStatus?
     @Published private(set) var hasConflict = false
     @Published private(set) var offline = false
+    @Published private(set) var unresolvedEditCount = 0
     @Published var editing = true
     @Published var error: String?
     @Published var notice: String?
@@ -38,6 +40,8 @@ final class WebsiteEditorModel: ObservableObject {
     @Published private(set) var renderID = UUID().uuidString
     let webView = WebsiteWebViewController()
     let drafts: WebsiteDraftStore
+    let assetStore: WebsiteAssetStore
+    private var previewAssets: [String: Data] = [:]
     private let defaults: UserDefaults
     private var source: (any WebsiteProjectSource)?
     private var generation = 0
@@ -55,8 +59,9 @@ final class WebsiteEditorModel: ObservableObject {
     private var preservationConflict = false
     private var pageGeneration = 0
 
-    init(drafts: WebsiteDraftStore = WebsiteDraftStore(), defaults: UserDefaults = .standard, loadTimeout: TimeInterval = 60) {
-        self.drafts = drafts; self.defaults = defaults
+    init(drafts: WebsiteDraftStore = WebsiteDraftStore(), defaults: UserDefaults = .standard, loadTimeout: TimeInterval = 60,
+         assetStore: WebsiteAssetStore = WebsiteAssetStore()) {
+        self.drafts = drafts; self.defaults = defaults; self.assetStore = assetStore
         self.loadTimeout = loadTimeout.isFinite ? max(0.05, min(120, loadTimeout)) : 60
         sourceChoice = WebsiteSourceChoice(rawValue: defaults.string(forKey: "website.sourceChoice") ?? "github") ?? .github
         if let path = defaults.string(forKey: "website.folderPath") { selectedFolderURL = URL(fileURLWithPath: path) }
@@ -85,7 +90,7 @@ final class WebsiteEditorModel: ObservableObject {
         guard request == generation, !terminating else { return false }
         draftTask?.cancel(); publicationTask?.cancel()
         webView.release()
-        source = nil; snapshot = nil; document = nil; preview = nil; draft = nil
+        source = nil; snapshot = nil; document = nil; preview = nil; draft = nil; previewAssets = [:]
         receipt = nil; publication = nil; error = nil; notice = nil; loadFailure = nil
         hasConflict = false; offline = false; preservationConflict = false; sourceAuthorized = false
         if let folderAccess { folderAccess.stopAccessingSecurityScopedResource(); self.folderAccess = nil }
@@ -236,7 +241,8 @@ final class WebsiteEditorModel: ObservableObject {
                     if value.hasChanges {
                         content = value.content; baseline = value.baseContent; baseRevision = value.baseRevision
                         conflict = value.baseRevision != loaded.revision && value.baseContent != loaded.content
-                    } else if value.baseRevision != loaded.revision || value.baseContent != loaded.content {
+                    } else if value.baseRevision != loaded.revision || value.baseContent != loaded.content ||
+                                (value.baseWriteBaseline != nil && value.baseWriteBaseline != WebsiteWriteBaseline(snapshot: loaded)) {
                         restoredDraft = try await drafts.adoptSnapshot(loaded, id: value.id, expectedContent: value.content, expectedReceipt: value.receipt)
                         restoredReceipt = nil
                     }
@@ -254,11 +260,13 @@ final class WebsiteEditorModel: ObservableObject {
                 let preparedSnapshot = copy(loaded, content: baseline, revision: baseRevision)
                 let pageID = value.pages.contains(where: { $0.id == self.selectedPageID }) ? selectedPageID : value.pages.first?.id ?? "home"
                 let nonce = UUID().uuidString
-                let preparedPreview = try WebsitePreviewBuilder.build(snapshot: preparedSnapshot, document: value, pageID: pageID, editing: editing, nonce: nonce)
+                let imported = try await loadPreviewAssets(document: value, snapshot: preparedSnapshot)
+                let preparedPreview = try WebsitePreviewBuilder.build(snapshot: preparedSnapshot, document: value, pageID: pageID, editing: editing, nonce: nonce, assetResources: imported)
                 guard request == generation, timedOutGeneration != request, !Task.isCancelled else { return }
                 // Commit a complete, validated replacement together. A refresh
                 // leaves the previous DOM and document visible until this point.
                 snapshot = preparedSnapshot; document = value; draft = restoredDraft; receipt = restoredReceipt
+                previewAssets = imported
                 selectedPageID = pageID; hasConflict = conflict; offline = usedCachedFallback
                 sourceAuthorized = true; preservationConflict = false
                 error = conflict ? WebsiteSourceError.changed.localizedDescription : fallbackFailure
@@ -406,7 +414,7 @@ final class WebsiteEditorModel: ObservableObject {
             let task = Task { [weak self] in
                 guard let self else { return }
                 do {
-                    let result = try await source.save(content: content, expectedRevision: saved.baseRevision, message: message)
+                    let result = try await source.save(content: content, expectedRevision: saved.baseRevision, baseline: saved.baseWriteBaseline, message: message)
                     var stored: WebsiteDraft?
                     do { stored = try await drafts.markSubmitted(id: saved.id, expectedContent: content, receipt: result) }
                     catch {
@@ -417,10 +425,12 @@ final class WebsiteEditorModel: ObservableObject {
                     }
                     guard request == generation else { return }
                     receipt = result
-                    self.snapshot = copy(snapshot, content: content, revision: result.revision)
+                    self.snapshot = copy(snapshot, content: content, revision: result.revision, writeBaseline: result.writeBaseline)
                     if let stored {
                         draft = stored
-                        self.document = try WebsiteDocument(content: stored.content, originalContent: content)
+                        var advanced = try WebsiteDocument(content: stored.content, originalContent: content)
+                        if let current = self.document { try advanced.inheritUniversalCatalog(from: current) }
+                        self.document = advanced
                         if stored.hasChanges {
                             notice = "来源已保存；保存期间新增的文案已保留为未提交草稿。"
                             publication = WebsitePublicationStatus(state: .draft, message: "新的草稿尚未写回，不能视为已经发布。")
@@ -530,9 +540,10 @@ final class WebsiteEditorModel: ObservableObject {
             hasConflict = true
             throw WebsiteSourceError.badDraft
         }
-        let rebased = try WebsiteDocument(content: body, originalContent: current.baseContent)
+        var rebased = try WebsiteDocument(content: body, originalContent: current.baseContent)
+        try rebased.inheritUniversalCatalog(from: document)
         draft = current; receipt = result
-        self.snapshot = copy(snapshot, content: current.baseContent, revision: current.baseRevision)
+        self.snapshot = copy(snapshot, content: current.baseContent, revision: current.baseRevision, writeBaseline: current.baseWriteBaseline)
         self.document = rebased
         hasConflict = false
         publication = rebased.isChanged ? WebsitePublicationStatus(state: .draft, message: "Agent 已保存上一版，当前新文字仍为未提交草稿。") : nil
@@ -590,13 +601,69 @@ final class WebsiteEditorModel: ObservableObject {
 
     private func rebuildPreview() throws {
         guard let snapshot, let document else { return }
+        unresolvedEditCount = 0
         renderNonce = UUID().uuidString
-        preview = try WebsitePreviewBuilder.build(snapshot: snapshot, document: document, pageID: selectedPageID, editing: editing, nonce: renderNonce)
+        preview = try WebsitePreviewBuilder.build(snapshot: snapshot, document: document, pageID: selectedPageID, editing: editing, nonce: renderNonce, assetResources: previewAssets)
         renderID = UUID().uuidString
     }
 
-    private func copy(_ snapshot: WebsiteSnapshot, content: String, revision: String) -> WebsiteSnapshot {
-        WebsiteSnapshot(location: snapshot.location, contentPath: snapshot.contentPath, resourceRoot: snapshot.resourceRoot, revision: revision, headRevision: snapshot.headRevision, content: content, resources: snapshot.resources, loadedAt: snapshot.loadedAt, websiteURL: snapshot.websiteURL)
+    private func copy(_ snapshot: WebsiteSnapshot, content: String, revision: String, writeBaseline: WebsiteWriteBaseline? = nil) -> WebsiteSnapshot {
+        WebsiteSnapshot(location: snapshot.location, contentPath: snapshot.contentPath, resourceRoot: snapshot.resourceRoot, revision: revision, headRevision: writeBaseline?.headRevision ?? snapshot.headRevision, content: content, resources: snapshot.resources, loadedAt: snapshot.loadedAt, websiteURL: snapshot.websiteURL)
+    }
+
+    private func loadPreviewAssets(document: WebsiteDocument, snapshot: WebsiteSnapshot) async throws -> [String: Data] {
+        var result: [String: Data] = [:]
+        for asset in document.universalManifest.assets {
+            if let data = snapshot.resources[asset.path] {
+                guard data.count == asset.byteCount,
+                      SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == asset.id else { throw WebsiteSourceError.changed }
+            } else { result[asset.path] = try await assetStore.data(for: asset) }
+        }
+        return result
+    }
+
+    func navigateUniversalRoute(_ path: String, nonce: String) async {
+        guard nonce == renderNonce, !loading, !publishing, !terminating,
+              let active = preview, active.isUniversal, let value = document else { return }
+        let request = generation
+        pageGeneration += 1
+        let pageRequest = pageGeneration
+        do {
+            if value.isChanged { try await persistDraft(flush: false) }
+            guard request == generation, pageRequest == pageGeneration, nonce == renderNonce, var latest = document else { return }
+            let routePath = URLComponents(string: path)?.path ?? path
+            let entry = active.pageEntries[path] ?? active.pageEntries[routePath] ?? active.entryPath
+            try latest.discoverUniversalPage(.init(path: path, entryPath: entry, title: path))
+            document = latest; selectedPageID = path
+            try rebuildPreview()
+        } catch { self.error = "这个页面的路由暂时无法接入编辑，已有草稿保留。" }
+    }
+
+    func reportUniversalStatus(_ count: Int, nonce: String) {
+        guard nonce == renderNonce else { return }
+        unresolvedEditCount = max(0, min(2_048, count))
+    }
+
+    func importUniversalImage(dataURL: String, requestID: String, nonce: String) async {
+        guard WebsiteEditorCapabilities.images, nonce == renderNonce, !loading, !publishing, !terminating else { return }
+        let request = generation
+        do {
+            guard dataURL.utf8.count <= 7 * 1_024 * 1_024,
+                  let comma = dataURL.firstIndex(of: ","), dataURL.hasPrefix("data:"),
+                  dataURL[..<comma].hasSuffix(";base64"),
+                  let bytes = Data(base64Encoded: String(dataURL[dataURL.index(after: comma)...])) else { throw WebsiteSourceError.invalidContent }
+            let type = String(dataURL[dataURL.index(dataURL.startIndex, offsetBy: 5)..<comma]).replacingOccurrences(of: ";base64", with: "")
+            let asset = try await assetStore.importImage(data: bytes, mimeType: type)
+            guard request == generation, nonce == renderNonce, var value = document else { return }
+            try value.registerUniversalAsset(asset)
+            document = value; previewAssets[asset.path] = bytes
+            try await webView.deliverUniversalAsset(requestID: requestID, asset: asset, dataURL: dataURL, nonce: nonce)
+            try await persistDraft(flush: true)
+        } catch {
+            guard request == generation, nonce == renderNonce else { return }
+            self.error = error.localizedDescription
+            await webView.rejectUniversalAsset(requestID: requestID, message: error.localizedDescription, nonce: nonce)
+        }
     }
 
     private func shellQuote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }

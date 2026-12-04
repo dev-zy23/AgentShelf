@@ -5,17 +5,17 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">在原网页上改文字，把草稿交给 Agent。</p>
-<p align="center"><strong>0.1.5 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.1.6 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center">简体中文 · <a href="README.en.md">English</a></p>
 
 AgentShelf 是一个原生 Mac 网页文案编辑器。连接 GitHub 仓库分支，或打开本地网站文件夹，在网页中修改文字并保存草稿；随后自行核对并写回来源，或让 Agent 接手提交和发布。菜单栏与问答记录也保留在同一个应用中。当前界面为简体中文。
 
-**0.1.5 修订**：新增明确的“重新读取仓库 / 文件夹”刷新操作；有本机草稿时也会读取最新代码与资源。文案基准冲突、网络失败或取消会保留原网页和草稿，不把旧缓存冒充刷新成功。
+**0.1.6 修订**：通用网页文字编辑，支持普通 HTML/JS/CSS 与已有构建产物；沿用同一套本地 / GitHub 草稿和 Agent 交接。文字修改采用独立设计文件与可发布运行时，不重写整个网页 DOM；现有 content.json 网站继续兼容。
 
 ## 功能
 
-- **在页面里编辑**：直接修改适配字段中的文字，保留页面布局、图片与非文字数据；可切换编辑和预览模式。
-- **两种来源**：GitHub 账号、可访问仓库与分支选择，以及本地项目根目录或 `public` 文件夹。
+- **在页面里编辑**：双击普通网页中的可见文字，或点击兼容模板的文字框编辑，保留原页面结构；可切换编辑和预览模式。
+- **两种来源**：GitHub 账号、可访问仓库与分支选择，以及本地项目根目录、`public`、`dist`、`build` 或 `out` 静态目录。
 - **本机草稿**：自动保存、手动保存、修改前后对比和版本冲突检查；保存草稿与写回正式内容分开进行。
 - **网页全屏**：隐藏侧栏和应用工具栏，保留悬浮编辑、保存与退出操作。
 - **Agent CLI**：读取同一份草稿、核对来源和差异、提交文案并检查发布状态。
@@ -38,7 +38,7 @@ open outputs/AgentShelf.app
 | --- | --- |
 | `AgentShelf.app` | 原生图形应用，含 `Contents/Helpers/agentshelf` |
 | `agentshelf` | 独立 CLI，供终端、脚本与 Agent 调用 |
-| `AgentShelf-0.1.5-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
+| `AgentShelf-0.1.6-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
 
 本地构建产物采用 ad-hoc 签名；脚本不执行 Developer ID 签名或 Apple 公证。
 
@@ -47,11 +47,11 @@ open outputs/AgentShelf.app
 1. 打开 **网站编辑**，选择 **GitHub 仓库** 或 **本地文件夹**。
 2. GitHub 来源先绑定账号，再从实际可访问的仓库和分支中选择；本地来源选择网站项目根目录或其 `public` 文件夹。
 3. 点击 **开始加载**，读取完成后再选择网站页面。应用启动或切换功能页时只恢复上次的来源候选，不自动发起加载；选择仓库、分支或本地目录也不会自动打开网站；未开始时右侧保持空白，没有占位图案或提示。
-4. 点击虚线框内的文字编辑。点 **预览模式** 查看页面，点 **保存草稿** 保存到本机。
+4. 普通网站双击文字打开编辑框；兼容模板点击虚线框内文字编辑。点 **预览模式** 查看页面，点 **保存草稿** 保存到本机。
 5. 通过 **下一步 → 核对修改并提交** 查看文字差异并写回，或选择 **保存并复制给 Agent**，把交接信息粘贴给 Agent。
-6. 对已经加载的网站，点 **刷新网站** 读取结果。有未提交修改时，会先保留草稿并刷新其预览。
+6. 对已加载的网站，点 **重新读取仓库 / 文件夹** 获取最新代码和资源；草稿会保留，基准冲突时暂停提交。
 
-GitHub 写回会在所选分支创建文案提交；本地写回只更新项目中的正式文案文件。网站部署由项目已有流程处理，应用分别显示提交与发布状态。
+GitHub 写回会在所选分支创建一次提交；通用编辑包含设计文件、运行时和 HTML 引用，本地写回同样更新这些受管理文件。网站部署由项目已有流程处理，应用分别显示提交与发布状态。
 
 按 **⇧⌘F** 进入网页全屏预览，可通过悬浮操作继续编辑和保存。按 **Esc** 或点击 **退出全屏** 恢复分栏；若窗口进入前已处于 macOS 原生全屏，则保留该全屏 Space。
 
@@ -79,13 +79,11 @@ AgentShelf 通过 [GitHub CLI](https://cli.github.com/) 访问 GitHub API。可�
 
 ## 当前支持的网站
 
-首个适配器面向 **`content.json` 驱动、带配套 HTML 模板与渲染器的静态站点**：
+普通网站可读取项目根、`public`、`dist`、`build` 或 `out` 中的 `index.html`，加载同目录的 HTML、CSS、JavaScript/ES module、JSON、图片和字体。双击可见的 DOM 文字编辑，修改仍为纯文本；框架重绘后会重新匹配，找不到或存在歧义时不猜测目标。已渲染的下拉菜单中的普通文字也可编辑。
 
-- 文案位于 `public/content.json` 或项目根目录的 `content.json`。
-- 使用 `schemaVersion: 1`、`site.navigation` 和 `pages`；页面标识为 `home`、`works`、`solutions`、`notes`、`about`。
-- HTML 包含 `<!-- ZYAI_SITE_CONTENT -->` 注入位置，并使用与适配器匹配的页面结构和文字字段映射。
+通用修改存入 `agentshelf.design.json`，提交时增加 `agentshelf-runtime.js` 及 HTML 中的受管理引用，不用页面序列化覆盖框架源码。现有 schema 1 `content.json` 模板保留精准字段映射；其通用设计使用可选 `_agentshelf` 字段。只访问路由、不实际编辑不会产生草稿变更。撤销 / 重做可用编辑框内的 **⌘Z / ⇧⌘Z**。
 
-适配器修改已识别的字符串字段，保留图片、路径、布局以及未知 JSON 字段。其他模板、内容格式或网站框架需要新增适配器。预览读取静态资源，不运行项目的 npm 或构建脚本；外部网络资源与任意页面跳转会被拦截。
+TSX、Vue 单文件组件、SSR 或需要构建工具的源码必须先由项目生成可运行的静态产物；应用不会自动执行 npm、构建或服务器命令。预览只使用同源本地快照，外部 CDN、接口、iframe 和跨站跳转被拦截。严格生产 CSP 仍由项目决定，应用不会为发布放宽其安全策略。Shadow DOM、Canvas 内文字、跨域内容和复杂运行时结构不能保证识别，后续可增加适配器。
 
 ## 让 Agent 接手
 
@@ -116,6 +114,7 @@ printf '%s\n' '保存这段问答内容' | ./outputs/agentshelf add --stdin --ti
 | 数据 | 默认位置 |
 | --- | --- |
 | 网站草稿与写回结果 | `~/Library/Application Support/AgentShelf/WebsiteDrafts/` |
+| 网页导入资产 | `~/Library/Application Support/AgentShelf/WebsiteAssets/` |
 | 问答数据库 | `~/Library/Application Support/AgentShelf/notes.sqlite3` |
 | 应用安装的 GitHub CLI | `~/Library/Application Support/AgentShelf/Tools/gh/bin/gh` |
 | 可重建缓存 | `~/Library/Caches/AgentShelf/` |

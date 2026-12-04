@@ -17,6 +17,21 @@ public struct WebsitePreview: Sendable, Equatable {
     /// Page ID to the site's relative route, used only for native page navigation.
     public let pagePaths: [String: String]
     public let editing: Bool
+    public let isUniversal: Bool
+    public let entryPath: String
+    public let hasUniversalEditor: Bool
+    public let pageEntries: [String: String]
+
+    public init(html: String, resources: [String: Data], bridgeScript: String, pageID: String, nonce: String,
+                editableFieldIDs: Set<String>, pagePaths: [String: String], editing: Bool,
+                isUniversal: Bool = false, entryPath: String = "index.html", hasUniversalEditor: Bool = false,
+                pageEntries: [String: String] = [:]) {
+        self.html = html; self.resources = resources; self.bridgeScript = bridgeScript
+        self.pageID = pageID; self.nonce = nonce; self.editableFieldIDs = editableFieldIDs
+        self.pagePaths = pagePaths; self.editing = editing; self.isUniversal = isUniversal
+        self.entryPath = entryPath; self.hasUniversalEditor = hasUniversalEditor
+        self.pageEntries = pageEntries
+    }
 
     public func validatedEdit(id: String, value: String, nonce: String) throws -> WebsiteInlineEdit {
         guard editing, self.nonce == nonce, editableFieldIDs.contains(id), value.utf8.count <= WebsiteLimits.contentBytes else {
@@ -32,7 +47,11 @@ public enum WebsitePreviewBuilder {
     public static let baseURL = URL(string: "agentshelf-site://preview/")!
     public static let contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'; media-src 'none'; worker-src 'none'"
 
-    public static func build(snapshot: WebsiteSnapshot, document: WebsiteDocument, pageID: String, editing: Bool, nonce: String) throws -> WebsitePreview {
+    public static func build(snapshot: WebsiteSnapshot, document: WebsiteDocument, pageID: String, editing: Bool, nonce: String,
+                             assetResources: [String: Data] = [:]) throws -> WebsitePreview {
+        if document.isUniversal {
+            return try buildUniversal(snapshot: snapshot, document: document, pageID: pageID, editing: editing, nonce: nonce, assetResources: assetResources)
+        }
         guard document.pages.contains(where: { $0.id == pageID }), !nonce.isEmpty, nonce.utf8.count <= 256,
               let index = snapshot.resources["index.html"], let template = String(data: index, encoding: .utf8),
               template.components(separatedBy: "<!-- ZYAI_SITE_CONTENT -->").count == 2,
@@ -50,7 +69,7 @@ public enum WebsitePreviewBuilder {
         let content = try document.encodedContent()
         guard content.utf8.count <= WebsiteLimits.contentBytes else { throw WebsiteSourceError.oversized }
         let embedded = "<script type=\"application/json\" id=\"site-content\" data-page=\"\(attribute(pageID))\">\(escapeScriptJSON(content))</script>"
-        var html = template.replacingOccurrences(of: "<!-- ZYAI_SITE_CONTENT -->", with: embedded)
+        var html = try removingManagedRuntime(from: template).replacingOccurrences(of: "<!-- ZYAI_SITE_CONTENT -->", with: embedded)
         let policy = "<meta http-equiv=\"Content-Security-Policy\" content=\"\(attribute(contentSecurityPolicy))\"><base href=\"\(baseURL.absoluteString)\">"
         guard let head = html.range(of: #"<head(?:\s[^>]*)?>"#, options: [.regularExpression, .caseInsensitive]) else { throw WebsiteSourceError.missingResource }
         html.insert(contentsOf: policy, at: head.upperBound)
@@ -70,10 +89,20 @@ public enum WebsitePreviewBuilder {
         let configData = try JSONSerialization.data(withJSONObject: configuration, options: [.sortedKeys, .withoutEscapingSlashes])
         guard let url = resourceBundle.url(forResource: "WebsiteEditorBridge", withExtension: "js"),
               let script = try? String(contentsOf: url, encoding: .utf8) else { throw WebsiteSourceError.missingResource }
-        let bridge = script.replacingOccurrences(of: "__AGENTSHELF_EDITOR_CONFIG__", with: escapeScriptJSON(String(decoding: configData, as: UTF8.self)))
+        let legacyBridge = script.replacingOccurrences(of: "__AGENTSHELF_EDITOR_CONFIG__", with: escapeScriptJSON(String(decoding: configData, as: UTF8.self)))
+        let route = document.universalManifest.pages.first { $0.entryPath == pageID || $0.path == document.pages.first(where: { $0.id == pageID })?.path }?.path
+            ?? normalizedPagePath(document.pages.first(where: { $0.id == pageID })?.path ?? "/")
+        let bridge = legacyBridge + "\n;\n" + (try universalEditorScript(document: document, pagePath: route, entryPath: "index.html", editing: editing, nonce: nonce))
+        resources.merge(assetResources) { _, imported in imported }
+        guard resources.count <= WebsiteLimits.resourceCount,
+              resources.values.allSatisfy({ $0.count <= WebsiteLimits.resourceBytes }),
+              resources.values.reduce(0, { $0 + $1.count }) <= WebsiteLimits.totalResourceBytes,
+              resources.keys.allSatisfy(isSafeResourcePath) else { throw WebsiteSourceError.oversized }
+        var allowed = Set(fields.compactMap { $0["id"] as? String })
+        allowed.insert("/__universal/document")
         return WebsitePreview(html: html, resources: resources, bridgeScript: bridge, pageID: pageID, nonce: nonce,
-            editableFieldIDs: Set(fields.compactMap { $0["id"] as? String }),
-            pagePaths: Dictionary(uniqueKeysWithValues: document.pages.map { ($0.id, $0.path) }), editing: editing)
+            editableFieldIDs: allowed,
+            pagePaths: Dictionary(uniqueKeysWithValues: document.pages.map { ($0.id, $0.path) }), editing: editing, hasUniversalEditor: true)
     }
 
     private static func hasFeaturedCard(template: String, resources: [String: Data]) -> Bool {
@@ -110,8 +139,8 @@ public enum WebsitePreviewBuilder {
     }
 
     /// Decode exactly once, then reject traversal or ambiguous encoded path segments.
-    public static func resourcePath(for url: URL) -> String? {
-        guard url.scheme == scheme, url.host == host, url.user == nil, url.password == nil, url.port == nil,
+    public static func resourcePath(for url: URL, expectedHost: String = host) -> String? {
+        guard url.scheme == scheme, url.host == expectedHost, url.user == nil, url.password == nil, url.port == nil,
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let path = components.percentEncodedPath.removingPercentEncoding else { return nil }
         let relative = path.hasPrefix("/") ? String(path.dropFirst()) : path
@@ -131,7 +160,7 @@ public enum WebsitePreviewBuilder {
             .replacingOccurrences(of: "'", with: "&#39;")
     }
 
-    private static var resourceBundle: Bundle {
+    static var resourceBundle: Bundle {
         let name = "AgentShelf_AgentShelfWebsite.bundle"
         let candidates = [Bundle.main.resourceURL?.appendingPathComponent(name),
             Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/" + name)]

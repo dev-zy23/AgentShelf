@@ -5,16 +5,16 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">Edit your website in place. Hand the draft to your agent.</p>
-<p align="center"><strong>0.1.5 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.1.6 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 
 AgentShelf is a native Mac editor for website copy. Connect a GitHub repository and branch, or open a local website folder, edit text on the page, and save a local draft. Review and write the changes back yourself, or hand them to an agent for committing and publishing. A menu bar entry and a Q&A archive are also included. The current interface is in Simplified Chinese.
 
-**0.1.5 revision**: explicitly reload the repository or folder, including the latest code and resources while a local draft exists. Content conflicts, network failures and cancellation preserve the existing page and draft; cached content is not reported as a successful refresh.
+**0.1.6 revision**: generic text editing for ordinary HTML/JS/CSS and existing build output, using the same local/GitHub drafts and agent handoff. Changes use a portable design manifest and production runtime rather than rewriting the live DOM; existing content.json sites remain compatible.
 
 ## Features
 
-- **Edit on the page**: change mapped text fields while preserving the layout, images and other data; switch between editing and preview modes.
+- **Edit on the page**: double-click visible website text, or click mapped fields in compatible templates, while preserving the original page structure; switch between editing and preview modes.
 - **Two sources**: select a GitHub account, accessible repository and branch, or open a local project root or `public` folder.
 - **Local drafts**: automatic and manual saving, before/after comparisons, and version conflict checks; saving a draft is separate from updating the source.
 - **Full-screen website view**: hide sidebars and app toolbars while keeping floating edit, save and exit controls.
@@ -38,7 +38,7 @@ The script builds for the current Mac's architecture and writes these artifacts 
 | --- | --- |
 | `AgentShelf.app` | Native app, including `Contents/Helpers/agentshelf` |
 | `agentshelf` | Standalone CLI for terminals, scripts and agents |
-| `AgentShelf-0.1.5-macOS-<architecture>.zip` | App archive generated with `--zip` |
+| `AgentShelf-0.1.6-macOS-<architecture>.zip` | App archive generated with `--zip` |
 
 Local build artifacts use ad-hoc signing. The script does not perform Developer ID signing or Apple notarization.
 
@@ -47,11 +47,11 @@ Local build artifacts use ad-hoc signing. The script does not perform Developer 
 1. Open **网站编辑** (Website editor), then choose **GitHub 仓库** (GitHub repository) or **本地文件夹** (Local folder).
 2. For GitHub, connect an account and choose from its accessible repositories and branches. For a local source, select the website's project root or its `public` folder.
 3. Click **开始加载** (Start loading), then select a website page after loading completes. Starting the app or switching sections only restores the previous source candidates without starting a load. Selecting a repository, branch or local folder does not open the website automatically; the right pane stays blank without a placeholder icon or message until loading starts.
-4. Click text inside a dashed outline to edit it. Use **预览模式** (Preview mode) to view the page and **保存草稿** (Save draft) to save locally.
+4. Double-click text on an ordinary website to open the editor, or click a dashed text outline in a compatible template. Use **预览模式** (Preview mode) to view the page and **保存草稿** (Save draft) to save locally.
 5. Under **下一步** (Next step), review the changes and submit them, or choose **保存并复制给 Agent** (Save and copy for agent) and paste the handoff into your agent chat.
-6. For a website already loaded, use **刷新网站** (Refresh website) to read the result. Unsubmitted changes are preserved as a draft and refreshed in the preview first.
+6. Use **重新读取仓库 / 文件夹** (Reload repository / folder) for current code and resources. Drafts are preserved and conflicting baselines block submission.
 
-Writing to GitHub creates a copy update commit on the selected branch. Writing to a local source updates its content file. Deployment is handled by the project's existing workflow; the app reports submission and publishing status separately.
+Writing to GitHub creates one commit on the selected branch. Generic changes include the design manifest, runtime and managed HTML references; local saves update the same managed files. Deployment is handled by the project's existing workflow; the app reports submission and publishing status separately.
 
 Press **⇧⌘F** for a full-screen website preview. Floating controls let you continue editing and saving. Press **Esc** or click **退出全屏** (Exit full screen) to restore the columns. If the window was already in macOS native full screen, that full-screen Space is preserved.
 
@@ -79,13 +79,11 @@ Reading supports a Markdown subset: headings, lists, inline styles and HTTP(S) l
 
 ## Supported websites
 
-The first adapter targets **static websites driven by `content.json`, with a matching HTML template and renderer**:
+Ordinary websites load `index.html` from the project root, `public`, `dist`, `build` or `out`, together with local HTML, CSS, JavaScript/ES modules, JSON, images and fonts. Double-click visible DOM text to edit plain text. Framework rerenders are matched again; missing or ambiguous targets are never guessed. Ordinary text in a rendered dropdown can also be edited.
 
-- Content is stored in `public/content.json` or `content.json` at the project root.
-- It uses `schemaVersion: 1`, `site.navigation` and `pages`, with page IDs `home`, `works`, `solutions`, `notes` and `about`.
-- The HTML includes the `<!-- ZYAI_SITE_CONTENT -->` injection hook and uses the page structure and text mappings expected by the adapter.
+Generic changes use `agentshelf.design.json`. Submission adds `agentshelf-runtime.js` and managed HTML references without serializing the live page over framework source. Existing schema 1 `content.json` templates retain their precise field mappings, with an optional `_agentshelf` design field. Visiting a route alone creates no change. Use **⌘Z / ⇧⌘Z** inside the editor for undo / redo.
 
-The adapter updates recognized string fields while preserving images, paths, layout and unknown JSON fields. Other templates, content formats and website frameworks require an additional adapter. The preview reads static resources without running the project's npm or build scripts. External network resources and arbitrary navigation are blocked.
+TSX, Vue single-file components, SSR and projects requiring build tools need runnable static output first. The app does not execute npm, build or server commands. Preview uses a same-origin local snapshot; external CDNs, APIs, iframes and cross-site navigation are blocked. Production CSP remains controlled by the project and is not relaxed for publication. Shadow DOM, Canvas text, cross-origin content and complex runtime structures are not guaranteed; adapters can be added later.
 
 ## Agent handoff
 
@@ -116,6 +114,7 @@ printf '%s\n' 'Save this Q&A text' | ./outputs/agentshelf add --stdin --title 'Q
 | Data | Default location |
 | --- | --- |
 | Website drafts and write results | `~/Library/Application Support/AgentShelf/WebsiteDrafts/` |
+| Imported website assets | `~/Library/Application Support/AgentShelf/WebsiteAssets/` |
 | Q&A database | `~/Library/Application Support/AgentShelf/notes.sqlite3` |
 | App-managed GitHub CLI | `~/Library/Application Support/AgentShelf/Tools/gh/bin/gh` |
 | Rebuildable caches | `~/Library/Caches/AgentShelf/` |

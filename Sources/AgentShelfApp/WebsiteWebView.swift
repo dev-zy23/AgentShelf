@@ -1,6 +1,7 @@
 import SwiftUI
 import WebKit
 import AgentShelfWebsite
+import UniformTypeIdentifiers
 
 @MainActor
 final class WebsiteWebViewController: ObservableObject {
@@ -36,13 +37,34 @@ final class WebsiteWebViewController: ObservableObject {
     func flush() async throws -> [WebsiteInlineEdit] {
         guard let webView, let preview, isReady else { throw WebsiteSourceError.missingResource }
         if !preview.editing { return [] }
-        let result = try await webView.callAsyncJavaScript("if (!window.__agentShelfEditor) throw new Error('Editor not ready'); return window.__agentShelfEditor.collect();", arguments: [:], in: nil, contentWorld: .defaultClient)
+        let result = try await webView.callAsyncJavaScript("""
+            if (!window.__agentShelfEditor) throw new Error('Editor not ready');
+            const edits=window.__agentShelfEditor.collect();
+            if (window.__agentShelfUniversalEditor && window.__agentShelfUniversalEditor!==window.__agentShelfEditor)
+              edits.push(...window.__agentShelfUniversalEditor.collect());
+            return Array.from(new Map(edits.map(edit=>[edit.id,edit])).values());
+            """, arguments: [:], in: nil, contentWorld: .defaultClient)
         guard self.webView === webView, isReady, self.preview?.nonce == preview.nonce,
               let values = result as? [[String: Any]], values.count <= preview.editableFieldIDs.count else { throw WebsiteSourceError.changed }
         return try values.map { value in
             guard let id = value["id"] as? String, let text = value["value"] as? String, let nonce = value["nonce"] as? String else { throw WebsiteSourceError.invalidContent }
             return try preview.validatedEdit(id: id, value: text, nonce: nonce)
         }
+    }
+
+    func deliverUniversalAsset(requestID: String, asset: UniversalWebsiteAsset, dataURL: String, nonce: String) async throws {
+        guard let webView, preview?.nonce == nonce, isReady else { throw WebsiteSourceError.changed }
+        let encoded = try JSONEncoder().encode(asset)
+        let descriptor = try JSONSerialization.jsonObject(with: encoded)
+        _ = try await webView.callAsyncJavaScript("return window.__agentShelfUniversalEditor?.receiveAsset(requestID, descriptor, dataURL);",
+            arguments: ["requestID": requestID, "descriptor": descriptor, "dataURL": dataURL], in: nil, contentWorld: .defaultClient)
+        guard self.webView === webView, preview?.nonce == nonce else { throw WebsiteSourceError.changed }
+    }
+
+    func rejectUniversalAsset(requestID: String, message: String, nonce: String) async {
+        guard let webView, preview?.nonce == nonce else { return }
+        _ = try? await webView.callAsyncJavaScript("return window.__agentShelfUniversalEditor?.receiveAssetFailure(requestID, message);",
+            arguments: ["requestID": requestID, "message": message], in: nil, contentWorld: .defaultClient)
     }
 
     func release() {
@@ -100,6 +122,9 @@ struct WebsiteWebView: NSViewRepresentable {
     let onEdit: (String, String, String) -> Void
     let onNavigatePage: (String) -> Void
     let onError: (String) -> Void
+    var onAsset: (String, String, String) -> Void = { _, _, _ in }
+    var onUniversalRoute: (String, String) -> Void = { _, _ in }
+    var onUniversalStatus: (Int, String) -> Void = { _, _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -146,6 +171,7 @@ struct WebsiteWebView: NSViewRepresentable {
         private var expectedNavigation: WKNavigation?
         private var renderAttempt = UUID()
         private var renderNamespace = ""
+        private var renderHost = WebsitePreviewBuilder.host
         private var readinessTask: Task<Void, Never>?
         private var progressObservation: NSKeyValueObservation?
         private var pendingLoadTask: Task<Void, Never>?
@@ -178,20 +204,27 @@ struct WebsiteWebView: NSViewRepresentable {
             webView.stopLoading()
             self.parent = parent; renderID = parent.renderID; activePreview = parent.preview
             let attempt = renderAttempt, nonce = parent.preview.nonce
-            renderNamespace = attempt.uuidString
-            let baseURL = WebsitePreviewBuilder.baseURL.appendingPathComponent(renderNamespace, isDirectory: true)
+            renderNamespace = parent.preview.isUniversal ? "" : attempt.uuidString
+            renderHost = parent.preview.isUniversal ? "r" + attempt.uuidString.replacingOccurrences(of: "-", with: "").lowercased() + ".preview" : WebsitePreviewBuilder.host
+            let baseURL = parent.preview.isUniversal ? URL(string: "\(WebsitePreviewBuilder.scheme)://\(renderHost)/")! : WebsitePreviewBuilder.baseURL.appendingPathComponent(renderNamespace, isDirectory: true)
             var scopedResources = parent.preview.resources
-            let scopedHTML = parent.preview.html.replacingOccurrences(of: "<base href=\"\(WebsitePreviewBuilder.baseURL.absoluteString)\">",
+            var scopedHTML = parent.preview.html.replacingOccurrences(of: "<base href=\"\(WebsitePreviewBuilder.baseURL.absoluteString)\">",
                 with: "<base href=\"\(baseURL.absoluteString)\">")
-            scopedResources["index.html"] = Data(scopedHTML.utf8)
+            let directory = (parent.preview.entryPath as NSString).deletingLastPathComponent
+            let originalBase = directory.isEmpty ? WebsitePreviewBuilder.baseURL : WebsitePreviewBuilder.baseURL.appendingPathComponent(directory, isDirectory: true)
+            let scopedBase = directory.isEmpty ? baseURL : baseURL.appendingPathComponent(directory, isDirectory: true)
+            scopedHTML = scopedHTML.replacingOccurrences(of: "<base data-agentshelf-preview href=\"\(originalBase.absoluteString)\">",
+                with: "<base data-agentshelf-preview href=\"\(scopedBase.absoluteString)\">")
+            scopedResources[parent.preview.entryPath] = Data(scopedHTML.utf8)
             let missingResource: @Sendable (String) -> Void = { [weak self] path in
                 Task { @MainActor in
                     guard let self, attempt == self.renderAttempt, let webView = self.webView,
-                          ["html", "js", "css"].contains((path as NSString).pathExtension.lowercased()) else { return }
+                          ["html", "htm", "js", "mjs", "css"].contains((path as NSString).pathExtension.lowercased()) else { return }
                     self.fail(webView, nonce: nonce, message: "读取网页资源失败：\(path)。请重新读取网站后重试。")
                 }
             }
-            resources.replace(scopedResources, nonce: nonce, namespace: renderNamespace, failure: missingResource)
+            resources.replace(scopedResources, nonce: nonce, namespace: renderNamespace, allowRootPaths: parent.preview.isUniversal,
+                expectedHost: renderHost, routes: parent.preview.pageEntries, failure: missingResource)
             let scripts = webView.configuration.userContentController
             scripts.removeAllUserScripts()
             scripts.addUserScript(WKUserScript(source: parent.preview.bridgeScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient))
@@ -207,8 +240,9 @@ struct WebsiteWebView: NSViewRepresentable {
                 }
             }
             initialNavigationPending = true
-            var components = URLComponents(url: baseURL.appendingPathComponent("index.html"), resolvingAgainstBaseURL: false)!
-            components.queryItems = [URLQueryItem(name: "render", value: nonce)]
+            let entryURL = parent.preview.isUniversal ? URL(string: parent.preview.pagePaths[parent.preview.pageID] ?? "/", relativeTo: baseURL)!.absoluteURL : baseURL.appendingPathComponent(parent.preview.entryPath)
+            var components = URLComponents(url: entryURL, resolvingAgainstBaseURL: false)!
+            if !parent.preview.isUniversal { components.queryItems = [URLQueryItem(name: "render", value: nonce)] }
             expectedNavigation = webView.load(URLRequest(url: components.url!, cachePolicy: .reloadIgnoringLocalCacheData))
             if expectedNavigation == nil { fail(webView, nonce: nonce, message: "无法开始载入网页，请重试。") }
         }
@@ -228,8 +262,22 @@ struct WebsiteWebView: NSViewRepresentable {
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard message.frameInfo.isMainFrame, message.webView === webView, let preview = activePreview,
-                  preview.editing, parent.editing, let body = message.body as? [String: Any],
+                  let body = message.body as? [String: Any],
                   let nonce = body["nonce"] as? String, nonce == preview.nonce else { return }
+            if body["kind"] as? String == "universalRoute", preview.isUniversal,
+               let path = body["path"] as? String, path.utf8.count <= 2_048 {
+                parent.onUniversalRoute(path, nonce); return
+            }
+            if body["kind"] as? String == "universalStatus", let count = body["count"] as? Int, count > 0 {
+                parent.onUniversalStatus(min(count, 2_048), nonce); return
+            }
+            if body["kind"] as? String == "universalStatus", body["count"] as? Int == 0 { parent.onUniversalStatus(0, nonce); return }
+            guard preview.editing, parent.editing else { return }
+            if body["kind"] as? String == "universalAsset", WebsiteEditorCapabilities.images,
+               let requestID = body["requestID"] as? String, UUID(uuidString: requestID) != nil,
+               let dataURL = body["dataURL"] as? String, dataURL.utf8.count <= 7 * 1_024 * 1_024 {
+                parent.onAsset(dataURL, requestID, nonce); return
+            }
             if body["kind"] as? String == "limit" { parent.onError("单段文字超过编辑大小限制，已保留上一次有效内容。"); return }
             guard let id = body["id"] as? String, let value = body["value"] as? String,
                   (try? preview.validatedEdit(id: id, value: value, nonce: nonce)) != nil else { return }
@@ -238,20 +286,32 @@ struct WebsiteWebView: NSViewRepresentable {
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             guard let url = action.request.url, let preview = activePreview,
-                  url.scheme == WebsitePreviewBuilder.scheme, url.host == WebsitePreviewBuilder.host,
+                  url.scheme == WebsitePreviewBuilder.scheme, url.host == renderHost,
                   url.user == nil, url.password == nil, url.port == nil else {
                 decisionHandler(.cancel)
                 if action.navigationType == .linkActivated { parent.onError("网页预览中的外部链接已拦截。"); }
                 return
             }
-            if initialNavigationPending, action.navigationType == .other, resources.path(for: url) == "index.html" {
+            if initialNavigationPending, action.navigationType == .other, resources.path(for: url) == preview.entryPath {
                 initialNavigationPending = false
                 decisionHandler(.allow); return
             }
+            if preview.isUniversal, let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                let route = parts.path + (parts.percentEncodedQuery.map { "?" + $0 } ?? "") + (parts.percentEncodedFragment.map { "#" + $0 } ?? "")
+                if resources.path(for: url) == preview.entryPath, url.fragment != nil, parts.query == nil {
+                    decisionHandler(.allow); return
+                }
+                decisionHandler(.cancel)
+                if let page = preview.pageEntries[route], preview.resources[page] != nil { parent.onNavigatePage(route) }
+                else if preview.pageEntries[parts.path] != nil || (parts.path as NSString).pathExtension.isEmpty {
+                    parent.onUniversalRoute(route, preview.nonce)
+                } else if action.navigationType == .linkActivated { parent.onError("这个链接不在已加载的网站页面中，请重新读取来源后核对。") }
+                return
+            }
             let absolutePath = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let prefix = renderNamespace + "/"
-            guard absolutePath == renderNamespace || absolutePath.hasPrefix(prefix) else { decisionHandler(.cancel); return }
-            let path = absolutePath == renderNamespace ? "" : String(absolutePath.dropFirst(prefix.count))
+            guard preview.isUniversal || absolutePath == renderNamespace || absolutePath.hasPrefix(prefix) else { decisionHandler(.cancel); return }
+            let path = absolutePath == renderNamespace ? "" : (absolutePath.hasPrefix(prefix) ? String(absolutePath.dropFirst(prefix.count)) : absolutePath)
             let page = preview.pagePaths.first { _, value in value.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == path }?.key
                 ?? preview.pagePaths.first { key, value in key == "works" && path.hasPrefix(value.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/") }?.key
             decisionHandler(.cancel)
@@ -268,8 +328,18 @@ struct WebsiteWebView: NSViewRepresentable {
                 guard let self, let webView else { return }
                 do {
                     while !Task.isCancelled {
-                        let value = try await webView.callAsyncJavaScript(Self.readinessScript,
-                            arguments: ["expectedPage": preview.pageID], in: nil, contentWorld: .defaultClient)
+                        let value: Any?
+                        do {
+                            value = try await webView.callAsyncJavaScript(preview.isUniversal ? Self.universalReadinessScript : Self.readinessScript,
+                                arguments: ["expectedPage": preview.pageID], in: nil, contentWorld: .defaultClient)
+                        } catch {
+                            let detail = (error as NSError).userInfo["WKJavaScriptExceptionMessage"] as? String ?? error.localizedDescription
+                            if preview.isUniversal, detail.contains("InvalidTransition"), parent.controller.isLoading {
+                                try await Task.sleep(for: .milliseconds(50))
+                                continue
+                            }
+                            throw error
+                        }
                         try Task.checkCancellation()
                         guard attempt == self.renderAttempt, self.webView === webView,
                               parent.controller.matches(webView, nonce: preview.nonce), parent.controller.isLoading else { return }
@@ -336,8 +406,37 @@ struct WebsiteWebView: NSViewRepresentable {
         const rect = main.getBoundingClientRect();
         return {ready: rect.width > 0, phase:'正在完成网页布局'};
         """#
+        private static let universalReadinessScript = #"""
+        if (document.readyState!=='complete') return {ready:false,phase:'正在载入网页资源'};
+        if (document.fonts && document.fonts.ready) await document.fonts.ready;
+        if (!document.body || !window.__agentShelfUniversalEditor) return {ready:false,phase:'正在准备通用编辑器'};
+        const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+        let node, visible=false;
+        while ((node=walker.nextNode())) {
+          const parent=node.parentElement;
+          if (!node.nodeValue.trim() || !parent || parent.closest('script,style,template,[data-agentshelf-editor-ui]')) continue;
+          if (parent.getClientRects().length) {visible=true;break;}
+        }
+        if (!visible) visible=Array.from(document.querySelectorAll('img,svg,canvas,video')).some(el=>el.getBoundingClientRect().width>0);
+        if (!visible) return {ready:false,phase:'正在等待网页内容生成'};
+        await Promise.race([new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))),new Promise(resolve=>setTimeout(resolve,100))]);
+        return {ready:true,phase:'网页已就绪'};
+        """#
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
-        func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) { completionHandler(nil) }
+        func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+            guard frame.isMainFrame, WebsiteEditorCapabilities.images, parent.editing,
+                  let preview = activePreview, preview.editing, preview.hasUniversalEditor,
+                  let window = webView.window else { completionHandler(nil); return }
+            let panel = NSOpenPanel()
+            panel.title = "替换图片"
+            panel.allowedContentTypes = [.png, .jpeg, .webP]
+            panel.allowsMultipleSelection = false; panel.canChooseDirectories = false
+            let nonce = preview.nonce
+            panel.beginSheetModal(for: window) { [weak self] response in
+                guard response == .OK, self?.activePreview?.nonce == nonce else { completionHandler(nil); return }
+                completionHandler(panel.urls)
+            }
+        }
     }
 }
 
@@ -354,34 +453,62 @@ private final class WebsiteResourceHandler: NSObject, WKURLSchemeHandler {
     private var resources: [String: Data] = [:]
     private var nonce: String?
     private var namespace = ""
+    private var allowRootPaths = false
+    private var expectedHost = WebsitePreviewBuilder.host
+    private var routes: [String: String] = [:]
     private var failureHandler: (@Sendable (String) -> Void)?
-    func replace(_ resources: [String: Data], nonce: String? = nil, namespace: String = "", failure: (@Sendable (String) -> Void)? = nil) {
+    func replace(_ resources: [String: Data], nonce: String? = nil, namespace: String = "", allowRootPaths: Bool = false,
+                 expectedHost: String = WebsitePreviewBuilder.host, routes: [String: String] = [:], failure: (@Sendable (String) -> Void)? = nil) {
         lock.lock()
-        self.resources = resources; self.nonce = nonce; self.namespace = namespace; failureHandler = failure
+        self.resources = resources; self.nonce = nonce; self.namespace = namespace; self.allowRootPaths = allowRootPaths; failureHandler = failure
+        self.expectedHost = expectedHost; self.routes = routes
         lock.unlock()
     }
     func path(for url: URL) -> String? {
-        guard let fullPath = WebsitePreviewBuilder.resourcePath(for: url) else { return nil }
-        lock.lock(); let prefix = namespace + "/"; lock.unlock()
-        guard fullPath.hasPrefix(prefix) else { return nil }
-        return String(fullPath.dropFirst(prefix.count))
+        lock.lock(); defer { lock.unlock() }
+        return resolvedPath(for: url)
+    }
+    private func resolvedPath(for url: URL) -> String? {
+        guard url.scheme == WebsitePreviewBuilder.scheme, url.host == expectedHost,
+              url.user == nil, url.password == nil, url.port == nil else { return nil }
+        if allowRootPaths {
+            guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+            let route = parts.path + (parts.percentEncodedQuery.map { "?" + $0 } ?? "") + (parts.percentEncodedFragment.map { "#" + $0 } ?? "")
+            if let entry = routes[route] ?? routes[parts.path] { return entry }
+        }
+        guard let fullPath = WebsitePreviewBuilder.resourcePath(for: url, expectedHost: expectedHost) else { return nil }
+        let prefix = namespace.isEmpty ? "" : namespace + "/"
+        if fullPath.hasPrefix(prefix), !prefix.isEmpty { return String(fullPath.dropFirst(prefix.count)) }
+        if allowRootPaths {
+            if resources[fullPath] != nil { return fullPath }
+            let parts = fullPath.split(separator: "/")
+            if parts.count > 1 {
+                let relative = parts.dropFirst().joined(separator: "/")
+                if resources[relative] != nil { return relative }
+            }
+            return fullPath
+        }
+        return nil
     }
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
-        guard let url = task.request.url, let fullPath = WebsitePreviewBuilder.resourcePath(for: url) else { task.didFailWithError(URLError(.cancelled)); return }
+        guard let url = task.request.url else { task.didFailWithError(URLError(.cancelled)); return }
         lock.lock()
-        let prefix = namespace + "/"
-        guard fullPath.hasPrefix(prefix) else { lock.unlock(); task.didFailWithError(URLError(.cancelled)); return }
-        let path = String(fullPath.dropFirst(prefix.count))
+        guard let path = resolvedPath(for: url) else { lock.unlock(); task.didFailWithError(URLError(.cancelled)); return }
         let data = resources[path], currentNonce = nonce, failure = failureHandler
         lock.unlock()
+        guard ["GET", "HEAD"].contains(task.request.httpMethod ?? "GET") else { task.didFailWithError(WebsiteSourceError.notWritable); return }
         let documentURL = path == "index.html" ? url : task.request.mainDocumentURL
         let requestNonce = documentURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "render" })?.value }
         if let requestNonce, requestNonce != currentNonce { task.didFailWithError(URLError(.cancelled)); return }
         guard let data else { failure?(path); task.didFailWithError(WebsiteSourceError.missingResource); return }
-        let mime: [String: String] = ["html": "text/html", "css": "text/css", "js": "text/javascript", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "gif": "image/gif", "ico": "image/x-icon", "woff": "font/woff", "woff2": "font/woff2", "ttf": "font/ttf"]
+        let mime: [String: String] = ["html": "text/html", "htm": "text/html", "css": "text/css", "js": "text/javascript", "mjs": "text/javascript", "json": "application/json", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "gif": "image/gif", "ico": "image/x-icon", "woff": "font/woff", "woff2": "font/woff2", "ttf": "font/ttf"]
         let type = mime[(path as NSString).pathExtension.lowercased()] ?? "application/octet-stream"
-        task.didReceive(URLResponse(url: url, mimeType: type, expectedContentLength: data.count, textEncodingName: type.hasPrefix("text/") || type == "image/svg+xml" ? "utf-8" : nil))
-        task.didReceive(data)
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
+            "Content-Type": type + ((type.hasPrefix("text/") || type == "application/json" || type == "image/svg+xml") ? "; charset=utf-8" : ""),
+            "Content-Length": String(data.count), "Cache-Control": "no-store, max-age=0"
+        ])!
+        task.didReceive(response)
+        if task.request.httpMethod != "HEAD" { task.didReceive(data) }
         task.didFinish()
     }
     func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) { /* Responses are synchronous, with no surviving I/O. */ }

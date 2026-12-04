@@ -33,15 +33,27 @@ public struct WebsiteTextChange: Identifiable, Sendable, Equatable {
 /// An adapter for the site's explicit text schema. JSON outside the text manifest
 /// remains opaque, including image paths, versions and future metadata.
 public struct WebsiteDocument: Sendable {
+    public static let universalFieldID = "/__universal/document"
     private var root: WebsiteJSON
     private let initial: WebsiteJSON
     private let baseline: WebsiteJSON
     private let initialContent: String
     private let baselineContent: String
+    private var universalDocument: UniversalWebsiteDocument
+    public let isUniversal: Bool
     public let fields: [WebsiteTextField]
 
     public init(content: String, originalContent: String? = nil) throws {
         let parsed = try Self.parse(content)
+        if case .array? = parsed.value(at: ["pages"]), parsed.value(at: ["formatVersion"]) != nil {
+            let document = try UniversalWebsiteDocument(content: content, originalContent: originalContent)
+            let original = try Self.parse(originalContent ?? content)
+            root = parsed; initial = parsed; baseline = original
+            initialContent = content; baselineContent = originalContent ?? content
+            universalDocument = document; isUniversal = true
+            fields = [WebsiteTextField(id: Self.universalFieldID, label: "网页设计", pageID: nil, entryIndex: nil, key: "document")]
+            return
+        }
         let manifest = try Self.manifest(parsed)
         let baselineContent = originalContent ?? content
         let original = try Self.parse(baselineContent)
@@ -51,9 +63,25 @@ public struct WebsiteDocument: Sendable {
         else { throw WebsiteSourceError.invalidContent }
         root = parsed; initial = parsed; baseline = original
         initialContent = content; self.baselineContent = baselineContent; fields = manifest
+        isUniversal = false
+        if parsed.value(at: ["_agentshelf"]) != nil || original.value(at: ["_agentshelf"]) != nil {
+            let currentDesign = try Self.legacyDesign(parsed), originalDesign = try Self.legacyDesign(original)
+            universalDocument = try UniversalWebsiteDocument(content: Self.designContent(currentDesign),
+                originalContent: Self.designContent(originalDesign))
+        } else {
+            universalDocument = try UniversalWebsiteDocument(manifest: Self.legacyDesign(parsed))
+        }
+        // A restored pending draft can contain newly imported but unused image
+        // descriptors. Keep its native registry without persisting phantom edits.
+        let normalizedDocument = universalDocument
+        try commitUniversal(normalizedDocument)
     }
 
     public var pages: [WebsitePage] {
+        if isUniversal {
+            let manifest = universalDocument.manifest
+            return manifest.pages.map { WebsitePage(id: $0.path, label: $0.title ?? $0.path, path: $0.path) }
+        }
         guard case .array(let navigation)? = root.value(at: ["site", "navigation"]) else { return [] }
         return navigation.compactMap { value in
             guard let id = value.value(at: ["page"])?.string,
@@ -63,14 +91,23 @@ public struct WebsiteDocument: Sendable {
         }
     }
 
-    public var isChanged: Bool { root != baseline }
+    public var isChanged: Bool { isUniversal ? universalDocument.isChanged : root != baseline }
+    public var universalManifest: UniversalWebsiteManifest { universalDocument.manifest }
+    public var persistentUniversalManifest: UniversalWebsiteManifest { universalDocument.persistentManifest }
+    public var hasUniversalEdits: Bool {
+        let manifest = persistentUniversalManifest
+        return !manifest.patches.isEmpty || !manifest.insertions.isEmpty || !manifest.assets.isEmpty
+    }
+    public var usesUniversalRuntime: Bool { isUniversal || root.value(at: ["_agentshelf"]) != nil }
 
     public func value(for id: String) -> String? {
+        if id == Self.universalFieldID { return try? universalDocument.encodedContent() }
         guard fields.contains(where: { $0.id == id }) else { return nil }
         return root.value(at: Self.components(id))?.string
     }
 
     public mutating func setValue(_ value: String, for id: String) throws {
+        if id == Self.universalFieldID { try replaceUniversalManifest(content: value); return }
         guard fields.contains(where: { $0.id == id }) else { throw WebsiteSourceError.invalidContent }
         guard value.utf8.count <= WebsiteLimits.contentBytes else { throw WebsiteSourceError.oversized }
         let previous = root
@@ -80,6 +117,7 @@ public struct WebsiteDocument: Sendable {
     }
 
     public func encodedContent() throws -> String {
+        if isUniversal { return try universalDocument.encodedContent() }
         if root == initial { return initialContent }
         if root == baseline { return baselineContent }
         guard let data = try? JSONSerialization.data(withJSONObject: root.object,
@@ -90,21 +128,77 @@ public struct WebsiteDocument: Sendable {
     }
 
     public func changes() -> [WebsiteTextChange] {
-        fields.compactMap { field in
+        let textChanges = isUniversal ? [] : fields.compactMap { field -> WebsiteTextChange? in
             let path = Self.components(field.id)
             guard let before = baseline.value(at: path)?.string, let after = root.value(at: path)?.string,
                   before != after else { return nil }
             return WebsiteTextChange(id: field.id, label: field.label, pageID: field.pageID, oldValue: before, newValue: after)
         }
+        return textChanges + universalDocument.changes().map { change in
+            let names: [UniversalWebsiteChange.Kind: String] = [.patch: "网页元素", .insertion: "插入文字", .asset: "图片资源", .page: "网页入口"]
+            return WebsiteTextChange(id: "universal:" + change.id, label: names[change.kind] ?? "网页设计", pageID: change.pagePath,
+                oldValue: Self.designSummary(change.before), newValue: Self.designSummary(change.after))
+        }
     }
 
     public func validateForSaving() throws {
+        try universalDocument.validateForSaving()
+        if isUniversal { return }
         let required = fields.filter {
             $0.id == "/site/name" || $0.id.hasPrefix("/site/navigation/") || $0.key == "title"
         }
         guard required.allSatisfy({ !(value(for: $0.id) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
         else { throw WebsiteSourceError.invalidContent }
         _ = try encodedContent()
+    }
+
+    public mutating func replaceUniversalManifest(content: String, coalescingKey: String? = nil) throws {
+        var document = universalDocument
+        try document.replaceManifest(content: content, coalescingKey: coalescingKey)
+        try commitUniversal(document)
+    }
+
+    public mutating func registerUniversalAsset(_ asset: UniversalWebsiteAsset) throws {
+        var document = universalDocument
+        try document.registerAsset(asset)
+        try commitUniversal(document)
+    }
+
+    public mutating func inheritUniversalCatalog(from prior: WebsiteDocument) throws {
+        guard isUniversal == prior.isUniversal else { throw WebsiteSourceError.invalidContent }
+        var document = universalDocument
+        try document.inheritCatalog(from: prior.universalDocument)
+        try commitUniversal(document)
+    }
+
+    public mutating func discoverUniversalPage(_ page: UniversalWebsitePage) throws {
+        guard isUniversal else { throw WebsiteSourceError.unsupported }
+        var document = universalDocument
+        try document.discoverPage(page)
+        try commitUniversal(document)
+    }
+
+    public mutating func applyUniversalOperation(_ operation: UniversalWebsiteOperation, coalescingKey: String? = nil) throws {
+        var document = universalDocument
+        try document.apply(operation, coalescingKey: coalescingKey)
+        try commitUniversal(document)
+    }
+
+    private mutating func commitUniversal(_ document: UniversalWebsiteDocument) throws {
+        let previous = root, previousDocument = universalDocument
+        if !isUniversal {
+            guard case .object(var object) = root else { throw WebsiteSourceError.invalidContent }
+            let manifest = document.persistentManifest
+            if manifest.patches.isEmpty && manifest.insertions.isEmpty && manifest.assets.isEmpty { object.removeValue(forKey: "_agentshelf") }
+            else {
+                let content = try document.encodedContent()
+                object["_agentshelf"] = try Self.parse(content)
+            }
+            root = .object(object)
+        }
+        universalDocument = document
+        do { _ = try encodedContent() }
+        catch { root = previous; universalDocument = previousDocument; throw error }
     }
 
     private static func parse(_ content: String) throws -> WebsiteJSON {
@@ -123,8 +217,55 @@ public struct WebsiteDocument: Sendable {
 
     private static func masked(_ value: WebsiteJSON, fields: [WebsiteTextField]) throws -> WebsiteJSON {
         var result = value
+        if case .object(var object) = result { object.removeValue(forKey: "_agentshelf"); result = .object(object) }
         for field in fields { try result.replaceString(at: components(field.id), with: "") }
         return result
+    }
+
+    private static func legacyDesign(_ root: WebsiteJSON) throws -> UniversalWebsiteManifest {
+        guard case .array(let navigation)? = root.value(at: ["site", "navigation"]) else { throw WebsiteSourceError.invalidContent }
+        let pages = try navigation.map { item -> UniversalWebsitePage in
+            guard let path = item.value(at: ["path"])?.string else { throw WebsiteSourceError.invalidContent }
+            return UniversalWebsitePage(path: path.hasPrefix("/") ? path : "/" + path, entryPath: "index.html")
+        }
+        let empty = UniversalWebsiteManifest(pages: pages)
+        try UniversalWebsiteDocument.validate(empty)
+        if let design = root.value(at: ["_agentshelf"]) {
+            let manifest = try UniversalWebsiteDocument(content: designContent(design)).manifest
+            let expected = Dictionary(uniqueKeysWithValues: pages.map { ($0.path, $0.entryPath) })
+            guard manifest.pages.count == expected.count,
+                  manifest.pages.allSatisfy({ expected[$0.path] == $0.entryPath }) else { throw WebsiteSourceError.invalidContent }
+            return manifest
+        }
+        return empty
+    }
+
+    private static func designContent(_ manifest: UniversalWebsiteManifest) throws -> String {
+        try UniversalWebsiteDocument(manifest: manifest).encodedContent()
+    }
+    private static func designContent(_ value: WebsiteJSON) throws -> String {
+        guard case .object = value, let data = try? JSONSerialization.data(withJSONObject: value.object, options: [.sortedKeys, .withoutEscapingSlashes])
+        else { throw WebsiteSourceError.invalidContent }
+        return String(decoding: data, as: UTF8.self)
+    }
+    private static func designSummary(_ content: String?) -> String {
+        guard let content, let value = try? JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any] else { return "无" }
+        var lines: [String] = []
+        if let text = value["text"] as? String { lines.append("文字：\n" + text) }
+        if let style = value["style"] as? [String: Any] {
+            let names = [("font", "字体"), ("fontSize", "字号"), ("color", "颜色"), ("alignment", "对齐"), ("weight", "字重")]
+            lines.append(contentsOf: names.compactMap { key, label in style[key].map { label + "：" + String(describing: $0) } })
+        }
+        if let asset = value["imageAsset"] as? String { lines.append("图片：" + String(asset.prefix(12))) }
+        if let position = value["position"] as? [String: Any], let x = position["x"] as? Double, let y = position["y"] as? Double {
+            lines.append(String(format: "位置：%.1f%% / %.1f%%", x * 100, y * 100))
+        }
+        if let mime = value["mimeType"] as? String {
+            lines.append("图片格式：" + mime)
+            if let width = value["width"] as? Int, let height = value["height"] as? Int { lines.append("尺寸：\(width) × \(height)") }
+        }
+        if let entry = value["entryPath"] as? String { lines.append("入口：" + entry) }
+        return lines.isEmpty ? "恢复网页默认呈现" : lines.joined(separator: "\n")
     }
 
     private static func manifest(_ root: WebsiteJSON) throws -> [WebsiteTextField] {

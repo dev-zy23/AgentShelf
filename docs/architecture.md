@@ -1,4 +1,4 @@
-# AgentShelf 0.1.5 架构
+# AgentShelf 0.1.6 架构
 
 2026-11-30。沿用首个公开版本的 Swift、SwiftUI、AppKit、WKWebView 和系统 SQLite，最低支持 macOS 14。主流程是打开 GitHub 分支或本地网站文件夹，呈现网页、直接编辑文字、保存本机草稿，再由用户或 Agent 写回来源并检查发布。0.1.2 采用目录、默认阅读、显式编辑和连续追加，并整理标准快捷键与手动网站加载；现有数据格式、Markdown 上下文导出与网站草稿保持兼容。
 
@@ -6,9 +6,11 @@
 
 - [Sveltia 内容模型](https://github.com/sveltia/sveltia-cms/blob/136881d39277b710a69028d1b772a8b2083c8bcf/src/lib/services/config/loader.js)与[预览模板](https://github.com/sveltia/sveltia-cms/blob/136881d39277b710a69028d1b772a8b2083c8bcf/src/lib/services/api/methods/register-preview-template.js)：可视编辑需要显式内容模型与渲染适配。本项目借鉴草稿和预览分离，不尝试从任意运行时 DOM 反推源码。
 - [Decap 后端配置](https://github.com/decaporg/decap-cms/blob/4589962560fcff888596cce6ee9cf6bcfa339764/dev-test/backends/github/config.yml)：内容字段和后端来源可以分层。GitHub 与本地文件夹因此共享文档、预览、变更清单和草稿流程。上述项目仅作为设计参考，未复制其代码。
-- [GitHub Contents API](https://docs.github.com/en/rest/repos/contents#create-or-update-file-contents)支持携带原 blob SHA 的单文件更新。应用用它写回正式文案；发生冲突时保留草稿，不强推、不改分支引用，也不绕过受保护分支。
+- [GitHub Contents API](https://docs.github.com/en/rest/repos/contents#create-or-update-file-contents)用于旧模板纯文案更新；通用整包采用 [createCommitOnBranch](https://docs.github.com/en/graphql/reference/mutations#createcommitonbranch) 的 expectedHeadOid。发生冲突保留草稿，不强推、不绕过受保护分支。
 
-首个文案适配器面向 `public/content.json` 或根目录 `content.json` 驱动的静态网站，要求 `schemaVersion: 1`、`site.navigation` 和 `pages` 结构，以及 `home`、`works`、`solutions`、`notes`、`about` 五个页面标识。HTML 模板还需提供约定的内容注入标记与 DOM/渲染绑定，具体格式见 README。正式文字映射为稳定字段 ID，只允许白名单字符串变化；图片、链接路径、布局配置和未知字段保持原样。其他网站结构需要增加适配器，应用不会执行仓库构建脚本或用源码替代可视预览。
+0.1.6 新增通用浏览器页面路径：从项目根、public、dist、build、out 读取现成 HTML/JS/CSS/JSON 产物，使用 `UniversalWebsiteDocument` 保存页面、精确 DOM 文本锚点和受控设计属性。只修改原 Text.nodeValue，不以 live DOM 序列化覆盖框架源码。需要构建的源码由项目自行处理，应用不执行仓库命令。现有 content.json schema 1 模板保留高精度字段映射，不再是通用功能的前提。
+
+`UniversalWebsiteRuntime.js` 是自主实现的编辑/生产运行时；`UniversalWebsiteEditorBridge.js` 提供隔离世界中的选择、输入与撤销。通用页面使用 `agentshelf.design.json`，旧模板使用可选 `_agentshelf`；发布包包含受管理 bootstrap、runtime 和实际引用资产。原始 HTML 除该管理区块外保留字节，生产 CSP 不自动放宽。设计依据和扩展范围见 [可视编辑方案](visual-editor-plan.md)。
 
 ## 分层
 
@@ -28,7 +30,7 @@ flowchart TD
   CLI --> Source
   CLI --> Document
   GitHub --> Gh[gh API / gh 认证]
-  Gh --> API[GitHub Contents / Actions API]
+  Gh --> API[GitHub Contents / GraphQL / Actions API]
   UI --> Notes[共享问答业务层]
   CLI --> Notes
   Notes --> SQLite[(系统 SQLite)]
@@ -64,9 +66,9 @@ flowchart TD
 
 GitHub 绑定复用 GitHub CLI 的认证，显式绑定或选择目录时验证账号并列出其可访问仓库与分支。启动及切换页面只恢复本机账号、仓库、分支和文件夹候选，不启动网络请求或读取网站文件。用户点击“开始加载”后才核对账号与选择并打开网站；本地文件夹也先选择，再手动开始。未加载时保留干净空白，不显示占位图案或说明；来源选择与唯一的“开始加载”按钮位于中间列，不挂载编辑工具栏。空目录说明避免强制纵向固有尺寸，以免分栏在窄列测量时被异常最小高度撑出窗口。换选择先保留草稿并清除旧预览。缺少 gh 时，用户确认后可从官方发布源下载、核验 SHA256，并安装到应用自己的工具目录，不使用管理员权限或修改全局 PATH。项目不随包分发 gh 二进制。
 
-GitHub 来源固定分支 head，再按 Git Tree 和 Blob SHA 读取正式文案与静态资源，避免混合不同修订。目录被截断、文件缺失或资源超限时明确失败；不会把部分快照标记为完整。更新仅对正式文案执行一次带分支和原 SHA 的 Contents PUT，正文写入私有临时 JSON 文件，不放入进程参数。写入结果不明确时保留草稿，先核对远端，不自动重试写请求。
+GitHub 来源固定分支 head，再按 Git Tree 和 Blob SHA 读取正式文案与静态资源，避免混合不同修订。目录被截断、文件缺失或资源超限时明确失败；不会把部分快照标记为完整。旧模板纯文案执行一次 Contents PUT，通用修改以一次 GraphQL mutation 提交完整包；请求写入私有临时 JSON 文件，不放入进程参数。写入结果不明确时保留草稿，先核对远端，不自动重试写请求。
 
-本地来源由用户选择项目目录，使用目录描述符和不跟随符号链接的读取方式限制访问范围；保存前重新核对内容摘要及目录身份，并原子替换正式文案。该保存不代表 Git 提交或网站部署。Agent CLI 读取同一份草稿和基准，调用相同来源协议写回；并发新增的文字通过修订和内容核对保留为新的待提交草稿。
+本地来源由用户选择项目目录，使用目录描述符和不跟随符号链接的读取方式限制访问范围；保存前重新核对内容、资源摘要及目录身份。单文件更新原子替换；整包先写资源、最后切换 manifest，失败尝试回滚。该保存不代表 Git 提交或网站部署。Agent CLI 读取同一份草稿和基准，调用相同来源协议写回；并发新增修改通过修订和内容核对保留为新的待提交草稿。
 
 `WebsiteLoadProgress` 报告账号、分支、目录、文案、资源和校验阶段。进度数量仅在实际完成读取或校验缓存后增加，不以时间推算完成百分比。仓库和分支目录请求各有 20 秒预算；网站读取默认共享 60 秒总截止时间，资源最多 3 个并行，常规 gh API 最多 4 个执行槽，排队计入请求预算。
 
@@ -116,6 +118,12 @@ outputs/                     本机构建产物，不纳入版本库
 
 版本按用户最新约定默认仅递增修订号；此前误分配的 0.2.0 已纠正为 0.1.2。GitHub 图形的出处与商标使用说明见应用资源中的 GitHubMarkNotice.txt，未纳入 GPL 代码授权范围。
 
-文字样式、图片与自由布局的后续扩展见 [可视编辑扩展方案](visual-editor-plan.md)；其中标明的能力尚未实装。
+通用文档预先建模受限字体、图片、位置和插入；0.1.6 只开放文字编辑，其他能力按独立补丁验证后开启。高级草稿使用 WebsiteDrafts/v2 独立命名空间，保留旧根目录草稿字节；旧 CLI 不会把高级草稿误判为纯文字。页面/资产注册表与持久投影分开，访问路由或导入后撤销不产生虚假修改。
 
 0.1.5 的“重新读取仓库/文件夹”始终执行真实来源读取；保留草稿与当前页面，单独的本机预览动作不冒充来源刷新。显式刷新不采用旧快照 fallback；发生文案基准冲突时保留原页面和基准，明确暂停提交。
+
+通用整包写回使用一次 GraphQL `createCommitOnBranch(expectedHeadOid)`，资源摘要也属于基准；精确核对旧 head、遵守分支保护。请求通过私有临时文件传入 gh，不放入进程参数；单次预算 8 MiB，超限保留草稿。旧模板纯文案保留 Contents PUT 路径。未知写入结果不重试，先核对对应提交。
+
+本地整包保存先写不可变资产、runtime 和 HTML，最后切换 manifest，失败尝试回滚；普通文件系统多文件操作不宣称整体原子。私有图片库位于 `Application Support/AgentShelf/WebsiteAssets`，实际解码 PNG/JPEG/WebP，限制 5 MiB、单帧、8192 边长 / 16MP，SHA256 不可变去重，仅发布实际引用资产。
+
+通用预览每次使用独立只读来源，支持同源 module、fetch 与根路径资源。桥消息限主框架、nonce 和已知字段；Swift 严格验证 manifest，拒绝未知字段、脚本、任意 CSS、越界路径和未批准资产。路由切换暂停旧页编辑，验证后重建；单纯发现页面不增加持久修改。

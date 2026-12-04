@@ -65,7 +65,10 @@ struct WebsiteSurfaceView: View {
             WebsiteWebView(preview: preview, renderID: editor.renderID, editing: editor.editing, controller: controller,
                 onEdit: { editor.applyEdit(id: $0, value: $1, nonce: $2) },
                 onNavigatePage: { page in Task { await editor.selectPage(page) } },
-                onError: { editor.error = $0 })
+                onError: { editor.error = $0 },
+                onAsset: { data, request, nonce in Task { await editor.importUniversalImage(dataURL: data, requestID: request, nonce: nonce) } },
+                onUniversalRoute: { path, nonce in Task { await editor.navigateUniversalRoute(path, nonce: nonce) } },
+                onUniversalStatus: { editor.reportUniversalStatus($0, nonce: $1) })
             .allowsHitTesting(!editor.loading && controller.isCurrentPreview(preview) && controller.isReady && !controller.isLoading)
             .overlay {
                 if controller.isCurrentPreview(preview), let error = controller.errorMessage {

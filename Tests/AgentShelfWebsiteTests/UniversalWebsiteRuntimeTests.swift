@@ -1,0 +1,508 @@
+import WebKit
+import CoreGraphics
+import CryptoKit
+import ImageIO
+import XCTest
+@testable import AgentShelfWebsite
+
+/// Independent, authored fixtures: no schema1 content markers or site-specific selectors.
+@MainActor
+final class UniversalWebsiteRuntimeTests: XCTestCase {
+    private let staticHTML = #"""
+    <!doctype html><html><head><meta charset="utf-8"><title>Plain fixture</title>
+    <style>body{font:16px sans-serif;padding:20px}.hidden{display:none}</style></head><body>
+    <h1 id="heading">独立静态网页</h1><p id="mixed"> 前文 <a href="https://example.com/">中文链接</a> 后文  </p>
+    <p class="duplicate">重复文字</p><p class="duplicate">重复文字</p>
+    <p class="hidden">隐藏内容</p><input value="表单原值"><textarea>表单正文</textarea>
+    <details id="menu"><summary>展开菜单</summary><a href="#destination">下拉链接</a></details>
+    <script>window.fixtureValue='脚本内部文字';</script></body></html>
+    """#
+    private let dynamicHTML = #"""
+    <!doctype html><html><head><meta charset="utf-8"><style>body{font:16px sans-serif;padding:20px}</style></head><body>
+    <button id="switch" type="button">切换作品</button><button id="dropdown" type="button" aria-expanded="false">菜单</button>
+    <div id="menu" hidden></div><main id="root"></main><script>
+    (()=>{let position=0;const entries=[['甲标题','甲正文'],['乙标题','乙正文']];
+      window.paintFixture=(index,replace=false)=>{position=index;const root=document.querySelector('#root');
+        if(replace||!root.firstChild)root.innerHTML='<article id="card"><h2></h2><p></p></article><aside><h2>甲标题</h2></aside>';
+        root.querySelector('article h2').firstChild ? root.querySelector('article h2').firstChild.nodeValue=entries[index][0] : root.querySelector('article h2').append(document.createTextNode(entries[index][0]));
+        root.querySelector('article p').textContent=entries[index][1];};
+      document.querySelector('#switch').onclick=()=>window.paintFixture(1-position);
+      document.querySelector('#dropdown').onclick=()=>{const button=document.querySelector('#dropdown'),menu=document.querySelector('#menu');menu.hidden=!menu.hidden;button.setAttribute('aria-expanded',String(!menu.hidden));if(!menu.hidden)menu.innerHTML='<a href="#dynamic">动态菜单链接</a>';};
+      window.paintFixture(0,true);setTimeout(()=>{const p=document.createElement('p');p.id='delayed';p.textContent='延迟生成的中文';document.body.append(p);},20);
+    })();</script></body></html>
+    """#
+
+    private func manifest(patches: [[String: Any]] = [], pages: [[String: Any]]? = nil) -> [String: Any] {
+        ["formatVersion": 1, "runtimeVersion": 1, "pages": pages ?? [["path": "/", "entryPath": "index.html"]],
+         "patches": patches, "insertions": [], "assets": []]
+    }
+    private func patch(_ selector: String, tag: String, exact: String, value: String,
+                       index: Int = 0, id: String = UUID().uuidString, page: String = "/") -> [String: Any] {
+        ["id": id, "pagePath": page, "anchor": ["selector": selector, "tag": tag, "textNodeIndex": index, "exact": exact], "text": value]
+    }
+
+    func testDiscoveryFindsVisibleLeafTextWithoutMarkersAndCountsWhitespaceTextNodes() async throws {
+        let session = try await load(html: staticHTML, manifest: manifest())
+        defer { session.close() }
+        let values = try await session.client("return window.__agentShelfUniversalEditor.discover();") as? [[String: Any]] ?? []
+        let texts = values.compactMap { $0["value"] as? String }
+        XCTAssertTrue(texts.contains("独立静态网页"))
+        XCTAssertTrue(texts.contains("中文链接"))
+        XCTAssertTrue(texts.contains(" 后文  "))
+        XCTAssertFalse(texts.contains("隐藏内容"))
+        XCTAssertFalse(texts.contains("表单正文"))
+        XCTAssertFalse(texts.contains("下拉链接"), "Closed disclosure content is not visible")
+        XCTAssertFalse(texts.contains { $0.contains("fixtureValue") })
+        let tail = try XCTUnwrap(values.first { $0["value"] as? String == " 后文  " }?["anchor"] as? [String: Any])
+        XCTAssertEqual(tail["textNodeIndex"] as? Int, 1)
+        XCTAssertEqual(tail["exact"] as? String, " 后文  ")
+        XCTAssertEqual(tail["tag"] as? String, "p")
+    }
+
+    func testRuntimeChangesOnlyAuthorizedTextNodeAndRejectsAmbiguousOrChangedAnchors() async throws {
+        var exact = patch("#mixed", tag: "p", exact: " 后文  ", value: " 新的后文\n保留空格  ", index: 1)
+        exact["anchor"] = ["selector": "#mixed", "tag": "p", "textNodeIndex": 1, "exact": " 后文  ", "prefix": "中文链接"]
+        let doc = manifest(patches: [exact, patch(".duplicate", tag: "p", exact: "重复文字", value: "错误替换"), patch("#heading", tag: "h1", exact: "过期原文", value: "错误标题")])
+        let session = try await load(html: staticHTML, manifest: doc)
+        defer { session.close() }
+        let state = try await session.client("return {text:document.querySelector('#mixed').lastChild.nodeValue,link:document.querySelector('#mixed a').outerHTML,heading:document.querySelector('#heading').textContent,duplicates:Array.from(document.querySelectorAll('.duplicate'),n=>n.textContent),status:window.__agentShelfUniversalEditor.status()};") as? [String: Any]
+        XCTAssertEqual(state?["text"] as? String, " 新的后文\n保留空格  ")
+        XCTAssertEqual(state?["link"] as? String, #"<a href="https://example.com/">中文链接</a>"#)
+        XCTAssertEqual(state?["heading"] as? String, "独立静态网页")
+        XCTAssertEqual(state?["duplicates"] as? [String], ["重复文字", "重复文字"])
+        XCTAssertEqual(Set((state?["status"] as? [[String: Any]] ?? []).compactMap { $0["reason"] as? String }), ["ambiguous", "changed"])
+    }
+
+    func testDynamicRerenderReappliesOnlyMatchingItemAndPreservesDropdownInteraction() async throws {
+        let doc = manifest(patches: [patch("#card > h2", tag: "h2", exact: "甲标题", value: "甲的修改")])
+        let session = try await load(html: dynamicHTML, manifest: doc)
+        defer { session.close() }
+        try await eventually { try await session.page("return document.querySelector('#card h2').textContent;") as? String == "甲的修改" }
+        _ = try await session.page("document.querySelector('#switch').click();return true;")
+        try await eventually { try await session.page("return document.querySelector('#card h2').textContent;") as? String == "乙标题" }
+        assertEqual(try await session.page("return document.querySelector('aside h2').textContent;") as? String, "甲标题")
+        _ = try await session.page("window.paintFixture(0,true);document.querySelector('#dropdown').click();return true;")
+        try await eventually { try await session.page("return document.querySelector('#card h2').textContent;") as? String == "甲的修改" }
+        let discovered = try await session.client("return window.__agentShelfUniversalEditor.discover().map(item=>item.value);") as? [String] ?? []
+        XCTAssertTrue(discovered.contains("动态菜单链接"))
+        try await eventually { try await session.client("return window.__agentShelfUniversalEditor.discover().some(item=>item.value==='延迟生成的中文');") as? Bool == true }
+        assertEqual(try await session.page("return document.querySelector('#dropdown').getAttribute('aria-expanded');") as? String, "true")
+    }
+
+    func testFloatingTextareaPreservesChineseNewlinesAndPostsValidatedManifestShape() async throws {
+        let session = try await load(html: staticHTML, manifest: manifest())
+        defer { session.close() }
+        let value = "修改后的中文\n<script>不是脚本</script>\n\n"
+        try await type(value, selector: "#heading", in: session)
+        let edits = try await collect(session)
+        XCTAssertEqual(edits.count, 1)
+        XCTAssertEqual(edits[0]["id"] as? String, "/__universal/document")
+        XCTAssertEqual(edits[0]["nonce"] as? String, session.nonce)
+        let content = try XCTUnwrap(edits[0]["value"] as? String)
+        let document = try UniversalWebsiteDocument(content: content)
+        XCTAssertEqual(document.manifest.patches.count, 1)
+        XCTAssertEqual(document.manifest.patches.first?.text, value)
+        XCTAssertEqual(document.manifest.patches.first?.anchor.exact, "独立静态网页")
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, value)
+        assertEqual(try await session.page("return document.querySelector('#heading').children.length;") as? Int, 0)
+        XCTAssertEqual(session.harness.messages.last?["nonce"] as? String, session.nonce)
+        assertEqual(try await session.page("return typeof window.__agentShelfUniversalEditor;") as? String, "undefined", "Editor globals and handler must stay in the isolated world")
+    }
+
+    func testEditorUndoRedoAndRepeatedEditsCollectOnlyLatestValue() async throws {
+        let session = try await load(html: staticHTML, manifest: manifest())
+        defer { session.close() }
+        try await type("第一次修改", selector: "#heading", in: session)
+        try await type("最后的修改", selector: "#heading", in: session)
+        var result = try await collectedManifest(session)
+        XCTAssertEqual((result["patches"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((result["patches"] as? [[String: Any]])?.first?["text"] as? String, "最后的修改")
+        _ = try await session.client("return window.__agentShelfUniversalEditor.undo();")
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "第一次修改")
+        _ = try await session.client("return window.__agentShelfUniversalEditor.redo();")
+        result = try await collectedManifest(session)
+        XCTAssertEqual((result["patches"] as? [[String: Any]])?.first?["text"] as? String, "最后的修改")
+    }
+
+    func testReadOnlyPreviewAppliesExistingPatchButHasNoEditingUIOrMessages() async throws {
+        let session = try await load(html: staticHTML, manifest: manifest(patches: [patch("#heading", tag: "h1", exact: "独立静态网页", value: "已发布标题")]), editing: false)
+        defer { session.close() }
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "已发布标题")
+        assertEqual(try await session.client("return document.querySelectorAll('[data-agentshelf-editor-ui]').length;") as? Int, 0)
+        let edits = try await collect(session)
+        XCTAssertTrue(edits.isEmpty)
+        XCTAssertTrue(session.harness.messages.isEmpty)
+    }
+
+    func testUnrelatedDOMChangesDoNotRewriteAlreadyAppliedTextOrLoopObserver() async throws {
+        let session = try await load(html: staticHTML, manifest: manifest(patches: [patch("#heading", tag: "h1", exact: "独立静态网页", value: "修改后的标题")]))
+        defer { session.close() }
+        _ = try await session.page("window.headingWrites=0;new MutationObserver(records=>{window.headingWrites+=records.filter(item=>item.type==='characterData').length;}).observe(document.querySelector('#heading'),{subtree:true,characterData:true});document.querySelector('#menu').open=true;const p=document.createElement('p');p.textContent='无关节点';document.body.append(p);return true;")
+        _ = try await session.client("await new Promise(resolve=>setTimeout(resolve,100));return true;")
+        assertEqual(try await session.page("return window.headingWrites;") as? Int, 0)
+    }
+
+    func testPortableRuntimeColdLoadFetchesManifestRelativeToScriptOnNestedSite() async throws {
+        let doc = manifest(patches: [patch("#heading", tag: "h1", exact: "冷启动原文", value: "发布后仍生效")])
+        let html = #"<!doctype html><html><head><meta charset="utf-8"><script defer src="agentshelf.runtime.js"></script></head><body><h1 id="heading">冷启动原文</h1></body></html>"#
+        let session = try await load(html: html, manifest: doc, production: true, entry: "project/index.html", extra: ["project/agentshelf.design.json": try JSONSerialization.data(withJSONObject: doc), "project/agentshelf.runtime.js": Data(try source("UniversalWebsiteRuntime.js").utf8)])
+        defer { session.close() }
+        try await eventually { try await session.page("return document.querySelector('#heading').textContent;") as? String == "发布后仍生效" }
+        XCTAssertTrue(session.harness.requested.contains("project/agentshelf.design.json"))
+        XCTAssertFalse(session.harness.requested.contains("agentshelf.design.json"))
+    }
+
+    func testBrowserReadyModuleFixtureRunsWithoutBuildAndNewRouteTextIsDiscoverable() async throws {
+        let html = #"<!doctype html><html><head><meta charset="utf-8"><script type="module" src="main.js"></script></head><body><main id="app"></main><button id="route">打开下一页</button></body></html>"#
+        let main = #"import {paint} from './view.js'; paint('模块首页');document.querySelector('#route').onclick=()=>{location.hash='/next';paint('模块第二页');};"#
+        let view = #"export function paint(value){document.querySelector('#app').innerHTML='<h1></h1><details><summary>独立菜单</summary><p>菜单内容</p></details>';document.querySelector('h1').textContent=value;}"#
+        let session = try await load(html: html, manifest: manifest(), extra: ["main.js": Data(main.utf8), "view.js": Data(view.utf8)])
+        defer { session.close() }
+        try await eventually { try await session.client("return window.__agentShelfUniversalEditor.discover().some(item=>item.value==='模块首页');") as? Bool == true }
+        XCTAssertTrue(session.harness.requested.contains("view.js"), "The imported module must actually execute")
+        assertEqual(try await session.page("return window.fixtureErrors.length;") as? Int, 0)
+        _ = try await session.page("document.querySelector('#route').click();return true;")
+        try await eventually { try await session.client("return window.__agentShelfUniversalEditor.discover().some(item=>item.value==='模块第二页');") as? Bool == true }
+    }
+
+    func testTypographyIsCapabilityGatedAndUsesTextIndependentElementAnchor() async throws {
+        let disabled = try await load(html: staticHTML, manifest: manifest())
+        defer { disabled.close() }
+        let refused = try await disabled.client("const editor=window.__agentShelfUniversalEditor;editor.select(editor.discover().find(item=>item.anchor.selector==='#heading').anchor);return editor.setTypography({fontSize:28});")
+        XCTAssertEqual(refused as? Bool, false)
+        let disabledEdits = try await collect(disabled)
+        XCTAssertTrue(disabledEdits.isEmpty)
+
+        let session = try await load(html: staticHTML, manifest: manifest(), typography: true)
+        defer { session.close() }
+        let accepted = try await session.client("const editor=window.__agentShelfUniversalEditor;editor.select(editor.discover().find(item=>item.anchor.selector==='#heading').anchor);return editor.setTypography({font:'serif',fontSize:28,color:'#123456',alignment:'center',weight:700});")
+        XCTAssertEqual(accepted as? Bool, true)
+        let enabledEdits = try await collect(session)
+        let document = try UniversalWebsiteDocument(content: try XCTUnwrap(enabledEdits.first?["value"] as? String))
+        let changed = try XCTUnwrap(document.manifest.patches.first)
+        XCTAssertNil(changed.anchor.textNodeIndex)
+        XCTAssertNil(changed.anchor.exact)
+        XCTAssertNil(changed.text)
+        XCTAssertEqual(changed.style?.fontSize, 28)
+        XCTAssertEqual(changed.style?.font, .serif)
+        XCTAssertEqual(changed.style?.color, "#123456")
+        assertEqual(try await session.page("return document.querySelector('#heading').style.textAlign;") as? String, "center")
+        _ = try await session.page("document.querySelector('#heading').firstChild.nodeValue='站点后来更新了文字';return true;")
+        try await eventually { try await session.page("return document.querySelector('#heading').style.fontSize;") as? String == "28px" }
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "站点后来更新了文字")
+    }
+
+    func testLegacyFieldKeepsItsOwnPlaintextEditingAndImmutableCollectAlias() async throws {
+        let html = #"<!doctype html><html><body><h1 id="legacy" data-agentshelf-field="/pages/home/title" contenteditable="plaintext-only">原字段正文</h1></body></html>"#
+        let session = try await load(html: html, manifest: manifest(), typography: true, legacyAlias: true)
+        defer { session.close() }
+        let accepted = try await session.client("const editor=window.__agentShelfUniversalEditor;const item=editor.discover().find(item=>item.anchor.selector==='#legacy');editor.select(item.anchor);return editor.setTypography({fontSize:24});")
+        XCTAssertEqual(accepted as? Bool, true)
+        let values = try await collect(session)
+        let document = try UniversalWebsiteDocument(content: try XCTUnwrap(values.first?["value"] as? String))
+        XCTAssertNil(document.manifest.patches.first?.text)
+        XCTAssertNil(document.manifest.patches.first?.anchor.exact)
+        assertEqual(try await session.client("return window.__agentShelfEditor.collect()[0].id;") as? String, "/legacy/original")
+        let ignored = try await session.client("const node=document.querySelector('#legacy');return node.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,cancelable:true,clientX:10,clientY:10}));")
+        XCTAssertEqual(ignored as? Bool, true, "Generic editing must not intercept the legacy plaintext gesture")
+    }
+
+    func testProductionRuntimeReadsConfiguredLegacyManifestWithoutReplacingSiteJSON() async throws {
+        let doc = manifest(patches: [patch("#heading", tag: "h1", exact: "旧结构正文", value: "补丁生效")])
+        let content: [String: Any] = ["schemaVersion": 1, "pages": ["home": ["title": "旧结构正文"]], "_agentshelf": doc]
+        let html = #"<!doctype html><html><head><script defer data-agentshelf-runtime src="agentshelf-runtime.js" data-manifest="content.json" data-manifest-key="_agentshelf"></script></head><body><h1 id="heading">旧结构正文</h1></body></html>"#
+        let session = try await load(html: html, manifest: doc, production: true, extra: ["content.json": try JSONSerialization.data(withJSONObject: content), "agentshelf-runtime.js": Data(try source("UniversalWebsiteRuntime.js").utf8)])
+        defer { session.close() }
+        try await eventually { try await session.page("return document.querySelector('#heading').textContent;") as? String == "补丁生效" }
+        XCTAssertTrue(session.harness.requested.contains("content.json"))
+        XCTAssertFalse(session.harness.requested.contains("agentshelf.design.json"))
+    }
+
+    func testRouteIdentityPreservesQueryAndHashInsteadOfApplyingAnotherEntityPatch() async throws {
+        let doc = manifest(patches: [patch("#heading", tag: "h1", exact: "独立静态网页", value: "实体A文字", page: "/product?id=A#summary")], pages: [["path": "/product?id=A#summary", "entryPath": "index.html"], ["path": "/product?id=B#summary", "entryPath": "index.html"]])
+        let session = try await load(html: staticHTML, manifest: doc, pagePath: "/product?id=B#summary", initialPath: "product?id=B#summary")
+        defer { session.close() }
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "独立静态网页")
+        let routes = try await session.client("return [window.__agentShelfUniversalRuntime.routePath('/product?id=A#summary'),window.__agentShelfUniversalRuntime.routePath('/product?id=B#summary')];") as? [String]
+        XCTAssertEqual(routes, ["/product?id=A#summary", "/product?id=B#summary"])
+        let rejected = try await session.client("const value=window.__agentShelfUniversalRuntime.create({document:argumentsManifest,pagePath:'/product?id=A#summary'});return value.status();", arguments: ["argumentsManifest": doc])
+        XCTAssertEqual((rejected as? [[String: Any]])?.first?["reason"] as? String, "route-changed")
+        let matching = try await load(html: staticHTML, manifest: doc, pagePath: "/product?id=A#summary", initialPath: "product?id=A#summary")
+        defer { matching.close() }
+        assertEqual(try await matching.page("return document.querySelector('#heading').textContent;") as? String, "实体A文字")
+    }
+
+    func testHistoryRouteChangePausesEditingAndRequestsNativeRemountWithoutSavingWrongPage() async throws {
+        let session = try await load(html: staticHTML, manifest: manifest())
+        defer { session.close() }
+        try await type("首页已修改", selector: "#heading", in: session)
+        _ = try await session.page("history.pushState({},'', '/other?id=B#summary');document.querySelector('#heading').textContent='新页面正文';return true;")
+        let edits = try await collect(session)
+        XCTAssertTrue(edits.isEmpty)
+        try await eventually { session.harness.messages.contains { $0["kind"] as? String == "universalRoute" } }
+        let route = try XCTUnwrap(session.harness.messages.last { $0["kind"] as? String == "universalRoute" })
+        XCTAssertEqual(route["path"] as? String, "/other?id=B#summary")
+        XCTAssertEqual(route["nonce"] as? String, session.nonce)
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "新页面正文")
+        let selected = try await session.client("const editor=window.__agentShelfUniversalEditor;return editor.select(editor.discover().find(item=>item.anchor.selector==='#heading').anchor);")
+        XCTAssertEqual(selected as? Bool, false)
+    }
+
+    func testUnresolvedPatchStatusReportsInitialCountAndRecoveryWithoutDuplicateOrRouteCounts() async throws {
+        let doc = manifest(patches: [
+            patch("#missing", tag: "p", exact: "稍后出现", value: "新内容"),
+            patch(".duplicate", tag: "p", exact: "重复文字", value: "唯一后修改"),
+            patch("#heading", tag: "h1", exact: "稍后取得标题", value: "新标题")
+        ])
+        let session = try await load(html: staticHTML, manifest: doc, editing: false)
+        defer { session.close() }
+        try await eventually { session.harness.messages.contains { $0["kind"] as? String == "universalStatus" && $0["count"] as? Int == 3 } }
+        let initial = session.harness.messages.filter { $0["kind"] as? String == "universalStatus" }
+        XCTAssertEqual(initial.compactMap { $0["count"] as? Int }, [3])
+        XCTAssertEqual(initial.first?["nonce"] as? String, session.nonce)
+        _ = try await session.page("const missing=document.createElement('p');missing.id='missing';missing.textContent='稍后出现';document.body.append(missing);document.querySelectorAll('.duplicate')[1].className='other';document.querySelector('#heading').firstChild.nodeValue='稍后取得标题';return true;")
+        try await eventually { session.harness.messages.last { $0["kind"] as? String == "universalStatus" }?["count"] as? Int == 0 }
+        _ = try await session.client("window.__agentShelfUniversalRuntime.resolve({selector:'#heading',tag:'h1'});document.querySelector('#menu').open=true;await new Promise(resolve=>setTimeout(resolve,80));return true;")
+        XCTAssertEqual(session.harness.messages.filter { $0["kind"] as? String == "universalStatus" }.compactMap { $0["count"] as? Int }, [3, 0])
+        _ = try await session.page("history.pushState({},'', '/different');return true;")
+        _ = try await session.client("return window.__agentShelfUniversalEditor.collect();")
+        XCTAssertEqual(session.harness.messages.filter { $0["kind"] as? String == "universalStatus" }.compactMap { $0["count"] as? Int }, [3, 0], "A route-only mismatch must not become an unresolved-edit warning")
+    }
+
+    func testUnicodeNestedRouteDecodesOnlyPathAndDoesNotReportFalseRouteChange() async throws {
+        let page = "/产品/?q=%2F#%E4%B8%AD"
+        let doc = manifest(patches: [patch("#heading", tag: "h1", exact: "独立静态网页", value: "中文路径补丁", page: page)], pages: [["path": page, "entryPath": "产品/index.html"]])
+        let session = try await load(html: staticHTML, manifest: doc, entry: "根目录/产品/index.html", pagePath: page,
+            initialPath: "根目录/产品/index.html?q=%2F#%E4%B8%AD", assetRootPath: "../")
+        defer { session.close() }
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "中文路径补丁")
+        let routes = try await session.client("const runtime=window.__agentShelfUniversalRuntime;window.__agentShelfUniversalEditor.collect();return [runtime.routePath('/%E4%BA%A7%E5%93%81/?q=%2F#%E4%B8%AD'),runtime.routePath('/%E4%A?q=%2F#%broken')];") as? [String]
+        XCTAssertEqual(routes, [page, "/%E4%A?q=%2F#%broken"])
+        XCTAssertFalse(session.harness.messages.contains { $0["kind"] as? String == "universalRoute" })
+        XCTAssertFalse(session.harness.messages.contains { $0["kind"] as? String == "universalStatus" }, "Initial zero conflicts must not emit a status notification")
+    }
+
+    private let imageHTML = #"""
+    <!doctype html><html><head><meta charset="utf-8"><style>img{width:120px;height:80px;object-fit:cover}</style></head><body>
+    <a href="#original-link"><picture><source srcset="large.png 2x"><img id="first" src="original.png" srcset="small.png 1x" alt="保留替代文字" width="120" height="80"></picture></a>
+    <img id="second" src="original.png" alt="第二张" width="120" height="80"></body></html>
+    """#
+
+    func testImageSelectionIsCapabilityGatedAndReadOnlyClicksKeepOriginalLink() async throws {
+        let image = try imageFixture(), resources = ["original.png": image.data, "small.png": image.data, "large.png": image.data]
+        let disabled = try await load(html: imageHTML, manifest: manifest(), extra: resources)
+        defer { disabled.close() }
+        assertEqual(try await disabled.client("const editor=window.__agentShelfUniversalEditor;return editor.select(editor.discoverImages()[0].anchor);") as? Bool, false)
+        let enabled = try await load(html: imageHTML, manifest: manifest(), images: true, extra: resources)
+        defer { enabled.close() }
+        assertEqual(try await enabled.client("return document.querySelector('#first').dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));") as? Bool, false)
+        let preview = try await load(html: imageHTML, manifest: manifest(), editing: false, images: true, extra: resources)
+        defer { preview.close() }
+        assertEqual(try await preview.client("return document.querySelector('#first').dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));") as? Bool, true)
+        // The original link may legitimately notify Native of a route change;
+        // browsing must not emit an asset import or document mutation.
+        XCTAssertTrue(preview.harness.messages.allSatisfy { $0["kind"] as? String == "universalRoute" })
+    }
+
+    func testImageReceiptPreviewsDataWithoutPersistingItAndUndoKeepsRegisteredAsset() async throws {
+        let original = try imageFixture(), replacement = try imageFixture(width: 5, height: 4)
+        let session = try await load(html: imageHTML, manifest: manifest(), images: true,
+            extra: ["original.png": original.data, "small.png": original.data, "large.png": original.data])
+        defer { session.close() }
+        let request = try await requestImage(replacement.dataURL, selector: "#first", session: session)
+        let message = try XCTUnwrap(session.harness.messages.last { $0["kind"] as? String == "universalAsset" })
+        XCTAssertEqual(message["requestID"] as? String, request)
+        XCTAssertEqual(message["nonce"] as? String, session.nonce)
+        XCTAssertEqual(message["dataURL"] as? String, replacement.dataURL)
+        let accepted = try await session.client("return window.__agentShelfUniversalEditor.receiveAsset(requestID,descriptor,dataURL);", arguments: ["requestID": request, "descriptor": replacement.descriptor, "dataURL": replacement.dataURL])
+        XCTAssertEqual(accepted as? Bool, true)
+        let values = try await collect(session), content = try XCTUnwrap(values.first?["value"] as? String)
+        var native = try UniversalWebsiteDocument(manifest: .init(pages: [.init(path: "/", entryPath: "index.html")]))
+        let asset = try JSONDecoder().decode(UniversalWebsiteAsset.self, from: JSONSerialization.data(withJSONObject: replacement.descriptor))
+        try native.registerAsset(asset)
+        try native.replaceManifest(content: content)
+        XCTAssertEqual(native.manifest.patches.first?.imageAsset, asset.id)
+        XCTAssertFalse(content.contains("base64"))
+        assertEqual(try await session.page("return document.querySelector('#first').getAttribute('src');") as? String, replacement.dataURL)
+        assertEqual(try await session.page("return document.querySelector('source').getAttribute('srcset');") as? String, "")
+        assertEqual(try await session.page("return document.querySelector('#first').alt;") as? String, "保留替代文字")
+        _ = try await session.client("return window.__agentShelfUniversalEditor.undo();")
+        assertEqual(try await session.page("return document.querySelector('#first').getAttribute('src');") as? String, "original.png")
+        assertEqual(try await session.page("return document.querySelector('#first').getAttribute('srcset');") as? String, "small.png 1x")
+        assertEqual(try await session.page("return document.querySelector('source').getAttribute('srcset');") as? String, "large.png 2x")
+        let undone = try await collectedManifest(session)
+        XCTAssertEqual((undone["assets"] as? [[String: Any]])?.count, 1)
+        XCTAssertTrue((undone["patches"] as? [[String: Any]])?.isEmpty == true)
+        _ = try await session.client("return window.__agentShelfUniversalEditor.redo();")
+        assertEqual(try await session.page("return document.querySelector('#first').getAttribute('src');") as? String, replacement.dataURL)
+        let box = try await session.page("const box=document.querySelector('#first').getBoundingClientRect();return [box.width,box.height];") as? [Double]
+        XCTAssertEqual(box, [120, 80])
+    }
+
+    func testStaleImageReceiptNeverReplacesAChangedSelectionButRetainsNativeRegistry() async throws {
+        let image = try imageFixture(), replacement = try imageFixture(width: 6)
+        let session = try await load(html: imageHTML, manifest: manifest(), images: true,
+            extra: ["original.png": image.data, "small.png": image.data, "large.png": image.data])
+        defer { session.close() }
+        let request = try await requestImage(replacement.dataURL, selector: "#first", session: session)
+        _ = try await session.client("const editor=window.__agentShelfUniversalEditor;return editor.select(editor.discoverImages().find(item=>item.anchor.selector==='#second').anchor);")
+        let accepted = try await session.client("return window.__agentShelfUniversalEditor.receiveAsset(requestID,descriptor,dataURL);", arguments: ["requestID": request, "descriptor": replacement.descriptor, "dataURL": replacement.dataURL])
+        XCTAssertEqual(accepted as? Bool, false)
+        let result = try await collectedManifest(session)
+        XCTAssertEqual((result["assets"] as? [[String: Any]])?.count, 1)
+        XCTAssertTrue((result["patches"] as? [[String: Any]])?.isEmpty == true)
+        assertEqual(try await session.page("return document.querySelector('#first').getAttribute('src');") as? String, "original.png")
+        assertEqual(try await session.page("return document.querySelector('#second').getAttribute('src');") as? String, "original.png")
+    }
+
+    func testImageImportFailureUnknownReceiptAndOversizedPayloadKeepOriginalPicture() async throws {
+        let image = try imageFixture()
+        let session = try await load(html: imageHTML, manifest: manifest(), images: true,
+            extra: ["original.png": image.data, "small.png": image.data, "large.png": image.data], maximumAssetBytes: image.data.count + 1)
+        defer { session.close() }
+        let request = try await requestImage(image.dataURL, selector: "#first", session: session)
+        assertEqual(try await session.client("return window.__agentShelfUniversalEditor.receiveAssetFailure(requestID,'图片验证失败');", arguments: ["requestID": request]) as? Bool, true)
+        assertEqual(try await session.client("return window.__agentShelfUniversalEditor.receiveAsset(requestID,descriptor,dataURL);", arguments: ["requestID": request, "descriptor": image.descriptor, "dataURL": image.dataURL]) as? Bool, false)
+        let refused = try await session.client("return window.__agentShelfUniversalEditor.requestImage('data:image/png;base64,'+'AAAA'.repeat(1024));")
+        XCTAssertTrue(refused == nil || refused is NSNull, "An oversized image must return JavaScript null, never a request UUID")
+        let edits = try await collect(session)
+        XCTAssertTrue(edits.isEmpty)
+        assertEqual(try await session.page("return document.querySelector('#first').getAttribute('src');") as? String, "original.png")
+    }
+
+    func testProductionImagePatchUsesPublishedAssetAndPreservesResponsiveSourcesBoxAndAlt() async throws {
+        let original = try imageFixture(), replacement = try imageFixture(width: 7, height: 2)
+        var doc = manifest(patches: [["id": UUID().uuidString, "pagePath": "/", "anchor": ["selector": "#first", "tag": "img"], "imageAsset": replacement.descriptor["id"]!]])
+        doc["assets"] = [replacement.descriptor]
+        let html = imageHTML.replacingOccurrences(of: "</head>", with: "<script defer src=\"agentshelf-runtime.js\"></script></head>")
+        let path = try XCTUnwrap(replacement.descriptor["path"] as? String)
+        let session = try await load(html: html, manifest: doc, production: true,
+            extra: ["original.png": original.data, "small.png": original.data, "large.png": original.data, path: replacement.data,
+                    "agentshelf.design.json": try JSONSerialization.data(withJSONObject: doc), "agentshelf-runtime.js": Data(try source("UniversalWebsiteRuntime.js").utf8)])
+        defer { session.close() }
+        try await eventually { try await session.page("return document.querySelector('#first').currentSrc.endsWith(path)&&document.querySelector('#first').complete;", arguments: ["path": path]) as? Bool == true }
+        XCTAssertTrue(session.harness.requested.contains(path))
+        assertEqual(try await session.page("return document.querySelector('#first').naturalWidth;") as? Int, 7)
+        assertEqual(try await session.page("return document.querySelector('#first').alt;") as? String, "保留替代文字")
+        let box = try await session.page("const box=document.querySelector('#first').getBoundingClientRect();return [box.width,box.height];") as? [Double]
+        XCTAssertEqual(box, [120, 80])
+    }
+
+    private func requestImage(_ dataURL: String, selector: String, session: Session) async throws -> String {
+        let request = try await session.client("const editor=window.__agentShelfUniversalEditor;const item=editor.discoverImages().find(item=>item.anchor.selector===selector);if(!item||!editor.select(item.anchor))return null;return editor.requestImage(dataURL);", arguments: ["selector": selector, "dataURL": dataURL])
+        return try XCTUnwrap(request as? String)
+    }
+    private func imageFixture(width: Int = 2, height: Int = 2) throws -> (data: Data, descriptor: [String: Any], dataURL: String) {
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.8, alpha: 1)); context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let bytes = NSMutableData(), image = try XCTUnwrap(context.makeImage())
+        let encoder = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(encoder, image, nil); XCTAssertTrue(CGImageDestinationFinalize(encoder))
+        let data = bytes as Data, id = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return (data, ["id": id, "path": "agentshelf-assets/" + id + ".png", "mimeType": "image/png", "width": width, "height": height, "byteCount": data.count], "data:image/png;base64," + data.base64EncodedString())
+    }
+
+    private func source(_ file: String) throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent("Sources/AgentShelfWebsite/Resources/" + file), encoding: .utf8)
+    }
+    private func load(html: String, manifest: [String: Any], editing: Bool = true, production: Bool = false,
+                      typography: Bool = false, legacyAlias: Bool = false, images: Bool = false,
+                      entry: String = "index.html", extra: [String: Data] = [:], pagePath: String = "/", initialPath: String? = nil, maximumAssetBytes: Int = 5 * 1024 * 1024, assetRootPath: String = "./") async throws -> Session {
+        let loaded = expectation(description: "Independent universal fixture loaded")
+        var resources = extra; resources[entry] = Data(html.utf8)
+        let url = URL(string: "universal-fixture://preview/" + (initialPath ?? entry))!
+        resources[String(url.path.dropFirst())] = Data(html.utf8)
+        let harness = UniversalRuntimeWebKitHarness(resources: resources, loaded: loaded)
+        let configuration = WKWebViewConfiguration(); configuration.websiteDataStore = .nonPersistent()
+        configuration.userContentController.addUserScript(WKUserScript(source: "window.fixtureErrors=[];window.addEventListener('error',event=>window.fixtureErrors.push(String(event.message)));", injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+        configuration.setURLSchemeHandler(harness, forURLScheme: "universal-fixture")
+        configuration.userContentController.add(harness, contentWorld: .defaultClient, name: "agentShelfEditor")
+        let nonce = UUID().uuidString
+        if !production {
+            let data = try JSONSerialization.data(withJSONObject: ["nonce": nonce, "pagePath": pagePath, "document": manifest, "editing": editing, "routeMode": legacyAlias ? "declared" : "location", "maximumAssetBytes": maximumAssetBytes, "assetRootPath": assetRootPath, "capabilities": ["text": true, "typography": typography, "images": images]], options: [.sortedKeys])
+            let config = String(decoding: data, as: UTF8.self)
+            let bridge = try source("UniversalWebsiteEditorBridge.js").replacingOccurrences(of: "__AGENTSHELF_UNIVERSAL_CONFIG__", with: config)
+            let legacy = legacyAlias ? "Object.defineProperty(window,'__agentShelfEditor',{value:Object.freeze({collect(){return [{id:'/legacy/original',value:'old',nonce:'fixture'}];}}),configurable:false});\n" : ""
+            configuration.userContentController.addUserScript(WKUserScript(source: legacy + (try source("UniversalWebsiteRuntime.js")) + "\n" + bridge, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient))
+        }
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 640), configuration: configuration)
+        view.navigationDelegate = harness
+        view.load(URLRequest(url: url))
+        await fulfillment(of: [loaded], timeout: 8)
+        XCTAssertNil(harness.error)
+        let session = Session(view: view, configuration: configuration, harness: harness, nonce: nonce)
+        // WebKit can report didFinish while an ES module graph is still loading
+        // and before the isolated user-script world is ready. Check those actual
+        // conditions with a finite deadline instead of adding an arbitrary sleep.
+        var ready = false
+        for _ in 0..<100 {
+            do {
+                let complete = try await session.page("return document.readyState==='complete';") as? Bool == true
+                if complete {
+                    var bridgeReady = production
+                    if !production { bridgeReady = try await session.client("return typeof window.__agentShelfUniversalEditor==='object';") as? Bool == true }
+                    if bridgeReady { ready = true; break }
+                }
+            } catch {
+                if !String(describing: error).contains("InvalidTransition") { throw error }
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(ready, "DOM, modules and the isolated editor bridge must become ready")
+        return session
+    }
+    private func type(_ text: String, selector: String, in session: Session) async throws {
+        let success = try await session.client("const item=window.__agentShelfUniversalEditor.discover().find(item=>item.anchor.selector===selector);if(!item||!window.__agentShelfUniversalEditor.select(item.anchor))return false;document.execCommand('selectAll');return document.execCommand('insertText',false,value);", arguments: ["selector": selector, "value": text])
+        XCTAssertEqual(success as? Bool, true)
+    }
+    private func collect(_ session: Session) async throws -> [[String: Any]] {
+        let result = try await session.client("return window.__agentShelfUniversalEditor.collect();")
+        return try XCTUnwrap(result as? [[String: Any]])
+    }
+    private func collectedManifest(_ session: Session) async throws -> [String: Any] {
+        let edits = try await collect(session), value = try XCTUnwrap(edits.first?["value"] as? String)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any])
+    }
+    private func assertEqual<T: Equatable>(_ actual: T?, _ expected: T?, _ message: String = "", file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(actual, expected, message, file: file, line: line)
+    }
+    private func eventually(_ condition: () async throws -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        for _ in 0..<80 { if try await condition() { return }; try await Task.sleep(for: .milliseconds(25)) }
+        XCTFail("Expected rendered condition was not reached", file: file, line: line)
+    }
+    @MainActor private struct Session {
+        let view: WKWebView
+        let configuration: WKWebViewConfiguration
+        let harness: UniversalRuntimeWebKitHarness
+        let nonce: String
+        func client(_ code: String, arguments: [String: Any] = [:]) async throws -> Any? { try await view.callAsyncJavaScript(code, arguments: arguments, in: nil, contentWorld: .defaultClient) }
+        func page(_ code: String, arguments: [String: Any] = [:]) async throws -> Any? { try await view.callAsyncJavaScript(code, arguments: arguments, in: nil, contentWorld: .page) }
+        func close() { view.stopLoading(); view.navigationDelegate = nil; configuration.userContentController.removeScriptMessageHandler(forName: "agentShelfEditor", contentWorld: .defaultClient) }
+    }
+}
+
+@MainActor
+private final class UniversalRuntimeWebKitHarness: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScriptMessageHandler {
+    let resources: [String: Data]
+    let loaded: XCTestExpectation
+    var requested = Set<String>()
+    var messages: [[String: Any]] = []
+    var error: Error?
+    private var finished = false
+    init(resources: [String: Data], loaded: XCTestExpectation) { self.resources = resources; self.loaded = loaded }
+    func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
+        guard let url = task.request.url else { task.didFailWithError(URLError(.badURL)); return }
+        let path = String(url.path.dropFirst()); requested.insert(path)
+        guard let data = resources[path] else { task.didFailWithError(URLError(.fileDoesNotExist)); return }
+        let type = path.hasSuffix(".js") ? "text/javascript" : path.hasSuffix(".json") ? "application/json" : path.hasSuffix(".png") ? "image/png" : "text/html"
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": type + "; charset=utf-8", "Cache-Control": "no-store"])!
+        task.didReceive(response); task.didReceive(data); task.didFinish()
+    }
+    func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {}
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finish() }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { self.error = error; finish() }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) { if let body = message.body as? [String: Any] { messages.append(body) } }
+    private func finish() { guard !finished else { return }; finished = true; loaded.fulfill() }
+}

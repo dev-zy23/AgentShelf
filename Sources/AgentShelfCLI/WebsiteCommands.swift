@@ -48,23 +48,32 @@ enum WebsiteCommands {
             }
             let document = try WebsiteDocument(content: draft.content, originalContent: draft.baseContent)
             try document.validateForSaving()
+            guard try document.encodedContent() == draft.content else { throw WebsiteSourceError.badDraft }
             let message = options.values["--message"] ?? "docs: update website copy"
             guard message.range(of: #"^[a-z]+(?:\([a-z0-9_-]+\))?: [^\r\n]+$"#, options: .regularExpression) != nil else {
                 throw WebsiteCommandError("提交说明请使用 type: summary 格式，例如 docs: update website copy。")
             }
             let result: WebsiteSaveReceipt
             var alreadyPresent = false
-            do { result = try await source.save(content: draft.content, expectedRevision: draft.baseRevision, message: message) }
+            do { result = try await source.save(content: draft.content, expectedRevision: draft.baseRevision, baseline: draft.baseWriteBaseline, message: message) }
             catch WebsiteSourceError.changed {
                 // A previous timed-out write may already contain this exact draft.
                 // Read and compare instead of creating a duplicate commit blindly.
                 let current = try await source.load()
                 let compare = try? WebsiteDocument(content: current.content, originalContent: draft.content)
                 guard compare?.isChanged == false else { throw WebsiteSourceError.changed }
+                let advanced = UniversalWebsitePublication.requiresBundle(content: draft.content)
+                if advanced {
+                    let package = try await UniversalWebsitePublication.build(snapshot: current, content: draft.content)
+                    guard package.files.allSatisfy({ path, data in
+                        path == package.contentRelativePath ? data == Data(current.content.utf8) : current.resources[path] == data
+                    }) else { throw WebsiteSourceError.changed }
+                }
                 let commitURL: URL?
                 if let repository = draft.location.repository, let sha = current.headRevision { commitURL = URL(string: "https://github.com/\(repository)/commit/\(sha)") }
                 else { commitURL = nil }
-                result = WebsiteSaveReceipt(location: draft.location, revision: current.revision, commitSHA: current.headRevision, commitURL: commitURL)
+                result = WebsiteSaveReceipt(location: draft.location, revision: current.revision, commitSHA: current.headRevision, commitURL: commitURL,
+                    writeBaseline: advanced ? WebsiteWriteBaseline(snapshot: current) : nil)
                 alreadyPresent = true
             }
             do { _ = try await store.markSubmitted(id: draft.id, expectedContent: draft.content, receipt: result) }

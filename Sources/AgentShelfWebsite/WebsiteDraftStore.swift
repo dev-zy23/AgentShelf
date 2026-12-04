@@ -12,13 +12,16 @@ public struct WebsiteDraft: Codable, Sendable, Equatable, Identifiable {
     public let content: String
     public let savedAt: Date
     public let receipt: WebsiteSaveReceipt?
+    public let baseWriteBaseline: WebsiteWriteBaseline?
     public var hasChanges: Bool { content != baseContent }
     public init(id: String, location: WebsiteLocation, contentPath: String, baseRevision: String,
-                baseContent: String, content: String, savedAt: Date, receipt: WebsiteSaveReceipt? = nil) {
+                baseContent: String, content: String, savedAt: Date, receipt: WebsiteSaveReceipt? = nil,
+                baseWriteBaseline: WebsiteWriteBaseline? = nil) {
         self.id = id; self.location = location; self.contentPath = contentPath; self.baseRevision = baseRevision
         self.baseContent = baseContent; self.content = content; self.savedAt = savedAt; self.receipt = receipt
+        self.baseWriteBaseline = baseWriteBaseline
     }
-    private enum CodingKeys: String, CodingKey { case id, location, contentPath, baseRevision, baseContent, content, savedAt, receipt, hasChanges }
+    private enum CodingKeys: String, CodingKey { case id, location, contentPath, baseRevision, baseContent, content, savedAt, receipt, hasChanges, baseWriteBaseline }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         id = try values.decode(String.self, forKey: .id)
@@ -29,6 +32,7 @@ public struct WebsiteDraft: Codable, Sendable, Equatable, Identifiable {
         content = try values.decode(String.self, forKey: .content)
         savedAt = try values.decode(Date.self, forKey: .savedAt)
         receipt = try values.decodeIfPresent(WebsiteSaveReceipt.self, forKey: .receipt)
+        baseWriteBaseline = try values.decodeIfPresent(WebsiteWriteBaseline.self, forKey: .baseWriteBaseline)
     }
     public func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
@@ -37,6 +41,7 @@ public struct WebsiteDraft: Codable, Sendable, Equatable, Identifiable {
         try values.encode(baseContent, forKey: .baseContent); try values.encode(content, forKey: .content)
         try values.encode(savedAt, forKey: .savedAt); try values.encodeIfPresent(receipt, forKey: .receipt)
         try values.encode(hasChanges, forKey: .hasChanges)
+        try values.encodeIfPresent(baseWriteBaseline, forKey: .baseWriteBaseline)
     }
 }
 
@@ -65,7 +70,10 @@ public actor WebsiteDraftStore {
         try Task.checkCancellation()
         try Self.validatePath(snapshot.contentPath)
         guard !snapshot.revision.isEmpty else { throw WebsiteSourceError.badDraft }
-        _ = try WebsiteDocument(content: content, originalContent: snapshot.content)
+        let document = try WebsiteDocument(content: content, originalContent: snapshot.content)
+        let canonicalContent = try document.encodedContent()
+        guard document.isUniversal == ((snapshot.contentPath as NSString).lastPathComponent == "agentshelf.design.json")
+        else { throw WebsiteSourceError.invalidPath }
         let id = Self.identifier(location: snapshot.location, contentPath: snapshot.contentPath)
         return try WebsitePrivateFiles.withLock(directory: directory) {
             try Task.checkCancellation()
@@ -75,9 +83,21 @@ public actor WebsiteDraftStore {
                 // the Agent's new base, rather than roll its receipt back.
                 throw WebsiteSourceError.badDraft
             }
+            let retainedV2 = try hasV2Draft(id: id)
+            let advanced = document.usesUniversalRuntime || retainedV2
+            let baseline: WebsiteWriteBaseline?
+            if advanced {
+                if existing?.receipt?.revision == snapshot.revision, let published = existing?.receipt?.writeBaseline {
+                    // The GUI may still hold pre-publication resource bytes.
+                    // A confirmed receipt is the authoritative new base.
+                    baseline = published
+                } else {
+                    baseline = existing?.hasChanges == true ? existing?.baseWriteBaseline ?? WebsiteWriteBaseline(snapshot: snapshot) : WebsiteWriteBaseline(snapshot: snapshot)
+                }
+            } else { baseline = nil }
             let value = WebsiteDraft(id: id, location: snapshot.location, contentPath: snapshot.contentPath,
-                baseRevision: snapshot.revision, baseContent: snapshot.content, content: content,
-                savedAt: Date(), receipt: existing?.receipt)
+                baseRevision: snapshot.revision, baseContent: snapshot.content, content: canonicalContent,
+                savedAt: Date(), receipt: existing?.receipt, baseWriteBaseline: baseline)
             try write(value)
             return value
         }
@@ -93,18 +113,27 @@ public actor WebsiteDraftStore {
 
     public func list() throws -> [WebsiteDraftSummary] {
         try WebsitePrivateFiles.withLock(directory: directory) {
-            let urls: [URL]
+            var urls: [URL]
             do { urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
             catch { throw WebsiteSourceError.disk }
-            return try urls.filter { $0.pathExtension == "json" }.map { url in
+            if let v2 = try v2Directory(create: false) {
+                do { urls += try FileManager.default.contentsOfDirectory(at: v2, includingPropertiesForKeys: nil) }
+                catch { throw WebsiteSourceError.disk }
+            }
+            var summaries: [String: WebsiteDraftSummary] = [:]
+            // Advanced drafts shadow a retained root draft with the same ID;
+            // old helpers can only see the unchanged legacy root copy.
+            for url in urls.filter({ $0.pathExtension == "json" }) {
                 let id = url.deletingPathExtension().lastPathComponent
                 try Self.validateID(id)
                 let data = try WebsitePrivateFiles.read(url: url, limit: 16 * WebsiteLimits.contentBytes)
                 guard let value = try? decoder.decode(WebsiteDraftSummary.self, from: data), value.id == id,
                       Self.identifier(location: value.location, contentPath: value.contentPath) == id
                 else { throw WebsiteSourceError.badDraft }
-                return value
-            }.sorted { $0.savedAt == $1.savedAt ? $0.id < $1.id : $0.savedAt > $1.savedAt }
+                try Self.validatePath(value.contentPath)
+                if summaries[id] == nil || url.deletingLastPathComponent().lastPathComponent == "v2" { summaries[id] = value }
+            }
+            return summaries.values.sorted { $0.savedAt == $1.savedAt ? $0.id < $1.id : $0.savedAt > $1.savedAt }
         }
     }
 
@@ -116,7 +145,7 @@ public actor WebsiteDraftStore {
             else { throw WebsiteSourceError.badDraft }
             let value = WebsiteDraft(id: existing.id, location: existing.location, contentPath: existing.contentPath,
                 baseRevision: receipt.revision, baseContent: existing.content, content: existing.content,
-                savedAt: Date(), receipt: receipt)
+                savedAt: Date(), receipt: receipt, baseWriteBaseline: receipt.writeBaseline)
             try write(value)
             return value
         }
@@ -126,22 +155,30 @@ public actor WebsiteDraftStore {
     public func remove(id: String) throws {
         try Self.validateID(id)
         try WebsitePrivateFiles.withLock(directory: directory) {
-            let url = directory.appendingPathComponent(id + ".json")
-            _ = try WebsitePrivateFiles.read(url: url, limit: 16 * WebsiteLimits.contentBytes)
-            guard Darwin.unlink(url.path) == 0 else { throw WebsiteSourceError.disk }
+            var urls = [directory.appendingPathComponent(id + ".json")]
+            if let v2 = try v2Directory(create: false) { urls.append(v2.appendingPathComponent(id + ".json")) }
+            var existing: [URL] = []
+            for url in urls {
+                do { _ = try WebsitePrivateFiles.read(url: url, limit: 16 * WebsiteLimits.contentBytes); existing.append(url) }
+                catch WebsiteSourceError.notFound { continue }
+            }
+            guard !existing.isEmpty else { throw WebsiteSourceError.notFound }
+            for url in existing { guard Darwin.unlink(url.path) == 0 else { throw WebsiteSourceError.disk } }
         }
     }
 
     public func adoptSnapshot(_ snapshot: WebsiteSnapshot, id: String, expectedContent: String, expectedReceipt: WebsiteSaveReceipt?) throws -> WebsiteDraft {
         try Self.validateID(id)
-        _ = try WebsiteDocument(content: snapshot.content)
+        let document = try WebsiteDocument(content: snapshot.content)
         return try WebsitePrivateFiles.withLock(directory: directory) {
             guard let current = try existingDraft(id: id), !current.hasChanges,
                   current.content == expectedContent, current.receipt == expectedReceipt,
                   current.location == snapshot.location, current.contentPath == snapshot.contentPath
             else { throw WebsiteSourceError.badDraft }
+            let retainedV2 = try hasV2Draft(id: id)
             let value = WebsiteDraft(id: id, location: snapshot.location, contentPath: snapshot.contentPath,
-                baseRevision: snapshot.revision, baseContent: snapshot.content, content: snapshot.content, savedAt: Date())
+                baseRevision: snapshot.revision, baseContent: snapshot.content, content: snapshot.content, savedAt: Date(),
+                baseWriteBaseline: document.usesUniversalRuntime || retainedV2 ? WebsiteWriteBaseline(snapshot: snapshot) : nil)
             try write(value)
             return value
         }
@@ -157,14 +194,14 @@ public actor WebsiteDraftStore {
             _ = try WebsiteDocument(content: current.content, originalContent: submittedContent)
             let value = WebsiteDraft(id: current.id, location: current.location, contentPath: current.contentPath,
                 baseRevision: receipt.revision, baseContent: submittedContent, content: current.content,
-                savedAt: Date(), receipt: receipt)
+                savedAt: Date(), receipt: receipt, baseWriteBaseline: receipt.writeBaseline)
             try write(value)
             return value
         }
     }
 
     private func existingDraft(id: String) throws -> WebsiteDraft? {
-        let url = directory.appendingPathComponent(id + ".json")
+        let url = try draftURL(id: id)
         let data: Data
         do { data = try WebsitePrivateFiles.read(url: url, limit: 16 * WebsiteLimits.contentBytes) }
         catch WebsiteSourceError.notFound { return nil }
@@ -180,9 +217,53 @@ public actor WebsiteDraftStore {
     private func write(_ value: WebsiteDraft) throws {
         do {
             let data = try encoder.encode(value)
-            try WebsitePrivateFiles.writeAtomic(data, to: directory.appendingPathComponent(value.id + ".json"))
+            let document = try WebsiteDocument(content: value.content, originalContent: value.baseContent)
+            let retainedV2 = try hasV2Draft(id: value.id)
+            let advanced = document.usesUniversalRuntime || value.baseWriteBaseline != nil || retainedV2
+            let destination: URL
+            if advanced {
+                guard let v2 = try v2Directory(create: true) else { throw WebsiteSourceError.disk }
+                destination = v2
+            } else { destination = directory }
+            try WebsitePrivateFiles.writeAtomic(data, to: destination.appendingPathComponent(value.id + ".json"))
         } catch let error as WebsiteSourceError { throw error }
         catch { throw WebsiteSourceError.disk }
+    }
+
+    private func v2Directory(create: Bool) throws -> URL? {
+        let url = directory.appendingPathComponent("v2", isDirectory: true)
+        var metadata = stat()
+        if lstat(url.path, &metadata) == 0 {
+            guard metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else { throw WebsiteSourceError.invalidPath }
+            if create {
+                let descriptor = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                guard descriptor >= 0 else { throw WebsiteSourceError.invalidPath }
+                defer { _ = Darwin.close(descriptor) }
+                guard fchmod(descriptor, 0o700) == 0 else { throw WebsiteSourceError.disk }
+            }
+            return url
+        }
+        guard errno == ENOENT else { throw WebsiteSourceError.disk }
+        guard create else { return nil }
+        do { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
+        catch { throw WebsiteSourceError.disk }
+        return url
+    }
+
+    private func hasV2Draft(id: String) throws -> Bool {
+        guard let v2 = try v2Directory(create: false) else { return false }
+        var metadata = stat()
+        if lstat(v2.appendingPathComponent(id + ".json").path, &metadata) == 0 {
+            guard metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw WebsiteSourceError.invalidPath }
+            return true
+        }
+        guard errno == ENOENT else { throw WebsiteSourceError.disk }
+        return false
+    }
+
+    private func draftURL(id: String) throws -> URL {
+        if try hasV2Draft(id: id), let v2 = try v2Directory(create: false) { return v2.appendingPathComponent(id + ".json") }
+        return directory.appendingPathComponent(id + ".json")
     }
 
     private static func identifier(location: WebsiteLocation, contentPath: String) -> String {
@@ -196,7 +277,7 @@ public actor WebsiteDraftStore {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         guard !path.hasPrefix("/"), !path.contains("\\"), !parts.isEmpty,
               path.utf8.count <= 4096, !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-              parts.allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") }), parts.last == "content.json"
+              parts.allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") }), ["content.json", "agentshelf.design.json"].contains(parts.last ?? "")
         else { throw WebsiteSourceError.invalidPath }
     }
 }

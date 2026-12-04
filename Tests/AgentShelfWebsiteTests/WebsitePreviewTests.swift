@@ -67,7 +67,8 @@ final class WebsitePreviewTests: XCTestCase {
     }
 
     func testResourcePathsRejectTraversalNetworkAndAmbiguousEncoding() throws {
-        for path in ["../secret.js", "/tmp/secret.js", "a/../secret.js", "a//x.js", "a\\x.js", "x.js?token=1", "a%2fb.js", "content.json"] { XCTAssertFalse(WebsitePreviewBuilder.isSafeResourcePath(path), path) }
+        for path in ["../secret.js", "/tmp/secret.js", "a/../secret.js", "a//x.js", "a\\x.js", "x.js?token=1", "a%2fb.js"] { XCTAssertFalse(WebsitePreviewBuilder.isSafeResourcePath(path), path) }
+        for path in ["content.json", "data/catalog.json", "assets/app.mjs"] { XCTAssertTrue(WebsitePreviewBuilder.isSafeResourcePath(path), path) }
         for raw in ["file:///tmp/a.js", "https://preview/a.js", "agentshelf-site://evil/a.js", "agentshelf-site://preview/a/%2e%2e/a.js", "agentshelf-site://preview/%252e%252e/a.js", "agentshelf-site://user@preview/a.js"] { XCTAssertNil(WebsitePreviewBuilder.resourcePath(for: URL(string: raw)!), raw) }
         XCTAssertEqual(WebsitePreviewBuilder.resourcePath(for: URL(string: "agentshelf-site://preview/style.css?v=1")!), "style.css")
         let document = try document()

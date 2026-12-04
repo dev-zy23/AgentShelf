@@ -244,16 +244,34 @@ final class GitHubServiceTests: XCTestCase {
 
     func testCancellationStopsReadRetryBeforeASecondAttempt() async throws {
         let dir = try directory()
-        let binary = try countedExecutable(in: dir, body: "echo 'unexpected EOF' >&2\nexit 1")
+        let started = dir.appendingPathComponent("first-attempt-started")
+        let release = dir.appendingPathComponent("release-first-attempt")
+        let binary = try countedExecutable(in: dir, body: """
+        if [ "$count" = 1 ]; then
+          echo 'unexpected EOF' >&2
+          : > \(quote(started.path))
+          while [ ! -f \(quote(release.path)) ]; do /bin/sleep 0.01; done
+        fi
+        exit 1
+        """)
         let service = GitHubService(cacheDirectory: dir, executableURL: binary)
         let task = Task { try await service.recent(repository: "dev-zy23/demo", branch: "main") }
-        for _ in 0..<200 {
-            if requestCount(in: dir) == 1 { break }
-            try await Task.sleep(nanoseconds: 5_000_000)
+        defer { task.cancel() }
+        let deadline = Date().addingTimeInterval(5)
+        while !FileManager.default.fileExists(atPath: started.path), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard FileManager.default.fileExists(atPath: started.path) else {
+            task.cancel()
+            _ = try? await task.value
+            XCTFail("The first read attempt did not reach its explicit startup barrier within five seconds")
+            return
         }
         XCTAssertEqual(requestCount(in: dir), 1)
-        try await Task.sleep(nanoseconds: 20_000_000)
+        // Hold the first transient failure at the process boundary until the
+        // cancellation is set. No scheduler-speed assumption or backoff race.
         task.cancel()
+        try Data().write(to: release)
         do { _ = try await task.value; XCTFail("Expected cancellation") }
         catch { XCTAssertTrue(error is CancellationError) }
         XCTAssertEqual(requestCount(in: dir), 1)

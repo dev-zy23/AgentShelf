@@ -208,7 +208,7 @@ public actor GitHubService {
     /// Shared by the website adapter; mutations use a private JSON input file, never body text in argv.
     func request(method: String = "GET", endpoint: String, fields: [String] = [], inputFile: URL? = nil,
                  timeout: TimeInterval = 20) async throws -> Data {
-        guard ["GET", "PUT"].contains(method), !endpoint.hasPrefix("/"), !endpoint.contains("://") else { throw GitHubError.invalidInput }
+        guard ["GET", "PUT", "POST", "PATCH"].contains(method), !endpoint.hasPrefix("/"), !endpoint.contains("://") else { throw GitHubError.invalidInput }
         var arguments = ["api", "--hostname", "github.com", "--method", method, endpoint,
                          "-H", "Accept: application/vnd.github+json"]
         for field in fields { arguments += ["-f", field] }
@@ -244,6 +244,13 @@ public actor GitHubService {
         guard let executable = GitHubExecutable.resolve(executableURL) else { throw GitHubError.missingCLI }
         let output = try await ProcessRunner.run(executable: executable, arguments: arguments, timeout: timeout)
         try Task.checkCancellation()
+        if output.status != 0, let method = arguments.firstIndex(of: "--method"), method + 2 < arguments.count,
+           arguments[method + 1] == "POST", arguments[method + 2] == "graphql",
+           let envelope = try? JSONSerialization.jsonObject(with: output.stdout) as? [String: Any], envelope["errors"] is [[String: Any]] {
+            // gh exits nonzero for GraphQL semantic errors. Preserve the typed
+            // envelope for mutation-specific conflict/permission classification.
+            return output.stdout
+        }
         guard output.status == 0 else {
             let text = String(data: output.stderr, encoding: .utf8)?.lowercased() ?? ""
             let httpStatus = httpStatusCode(text)

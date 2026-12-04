@@ -28,7 +28,7 @@ public enum WebsiteLimits {
     public static let resourceBytes = 5 * 1_024 * 1_024
     public static let totalResourceBytes = 32 * 1_024 * 1_024
     public static let resourceCount = 128
-    public static let resourceExtensions: Set<String> = ["html", "css", "js", "svg", "jpg", "jpeg", "png", "webp", "gif", "ico", "woff", "woff2", "ttf"]
+    public static let resourceExtensions: Set<String> = ["html", "htm", "css", "js", "mjs", "json", "svg", "jpg", "jpeg", "png", "webp", "gif", "ico", "woff", "woff2", "ttf"]
 }
 
 public struct WebsiteSnapshot: Codable, Sendable, Equatable {
@@ -55,8 +55,25 @@ public struct WebsiteSaveReceipt: Codable, Sendable, Equatable {
     public let commitSHA: String?
     public let commitURL: URL?
     public let savedAt: Date
-    public init(location: WebsiteLocation, revision: String, commitSHA: String? = nil, commitURL: URL? = nil, savedAt: Date = Date()) {
+    public let writeBaseline: WebsiteWriteBaseline?
+    public init(location: WebsiteLocation, revision: String, commitSHA: String? = nil, commitURL: URL? = nil, savedAt: Date = Date(), writeBaseline: WebsiteWriteBaseline? = nil) {
         self.location = location; self.revision = revision; self.commitSHA = commitSHA; self.commitURL = commitURL; self.savedAt = savedAt
+        self.writeBaseline = writeBaseline
+    }
+}
+
+/// The rendered resources are part of the edit's baseline, not only its text file.
+public struct WebsiteWriteBaseline: Codable, Sendable, Equatable {
+    public let headRevision: String?
+    public let resourceDigests: [String: String]
+    public init(headRevision: String?, resourceDigests: [String: String]) {
+        self.headRevision = headRevision; self.resourceDigests = resourceDigests
+    }
+    public init(snapshot: WebsiteSnapshot) {
+        headRevision = snapshot.headRevision
+        resourceDigests = snapshot.resources.mapValues { data in
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
     }
 }
 
@@ -73,10 +90,14 @@ public protocol WebsiteProjectSource: Sendable {
     func load() async throws -> WebsiteSnapshot
     func load(progress: WebsiteLoadProgressHandler?) async throws -> WebsiteSnapshot
     func save(content: String, expectedRevision: String, message: String) async throws -> WebsiteSaveReceipt
+    func save(content: String, expectedRevision: String, baseline: WebsiteWriteBaseline?, message: String) async throws -> WebsiteSaveReceipt
     func publicationStatus(receipt: WebsiteSaveReceipt) async throws -> WebsitePublicationStatus
 }
 
 public extension WebsiteProjectSource {
+    func save(content: String, expectedRevision: String, baseline: WebsiteWriteBaseline?, message: String) async throws -> WebsiteSaveReceipt {
+        try await save(content: content, expectedRevision: expectedRevision, message: message)
+    }
     func load(progress: WebsiteLoadProgressHandler?) async throws -> WebsiteSnapshot {
         try Task.checkCancellation()
         await progress?(WebsiteLoadProgress(stage: .readingContent))
@@ -95,7 +116,7 @@ public enum WebsiteSourceError: Error, LocalizedError, Equatable, Sendable {
     case unsupported, invalidContent, oversized, missingResource, invalidPath, changed, notWritable, disk, badDraft, notFound, unconfirmedSave
     public var errorDescription: String? {
         switch self {
-        case .unsupported: return "这个项目尚未包含可识别的网页文案结构。目前支持 content.json 驱动的静态站点，已保留原文件。"
+        case .unsupported: return "这个项目的网页结构暂时无法接入编辑。请提供可运行的 HTML/静态构建产物，原文件已保留。"
         case .invalidContent: return "文案内容格式无效，请检查必填标题，文字以外的页面结构需要保持原样。"
         case .oversized: return "网站文案或预览资源超过本版大小限制，未写入任何内容。"
         case .missingResource: return "缺少网页预览资源，请检查项目内的 index.html、样式和脚本。"

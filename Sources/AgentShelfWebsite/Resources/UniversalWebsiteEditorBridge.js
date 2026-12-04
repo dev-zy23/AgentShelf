@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: GPL-3.0-only
+(() => {
+  'use strict';
+  const config = __AGENTSHELF_UNIVERSAL_CONFIG__;
+  const shared = window.__agentShelfUniversalRuntime;
+  if (!shared) throw new Error('Universal runtime must be installed before the editor');
+  let manifest = JSON.parse(JSON.stringify(config.document));
+  const editing = config.editing === true;
+  const canText = editing && config.capabilities?.text !== false;
+  const canTypography = editing && config.capabilities?.typography === true;
+  const canImages = editing && config.capabilities?.images === true;
+  const maximumBytes = config.maximumTextBytes || 1024 * 1024;
+  const encode = value => new TextEncoder().encode(value).length;
+  const serialise = () => JSON.stringify(manifest);
+  const history = [], future = [];
+  const assetRegistry = new Map(manifest.assets.map(asset => [asset.id, asset]));
+  const pendingAssets = new Map();
+  let active = null, panel = null, textarea = null, outline = null, message = null, host = null, typography = null, imageTools = null, imageInput = null;
+  let lastPosted = serialise(), lastHistoryKey = '', lastHistoryTime = 0, destroyed = false;
+  let baseline = serialise();
+  const assetBaseURL = config.assetBaseURL || new URL(config.assetRootPath || './', document.baseURI).href;
+  let lastUnresolvedCount = 0;
+  function reportStatus(conflicts) {
+    const count = new Set(conflicts.filter(conflict => conflict.reason !== 'route-changed').map(conflict => conflict.id)).size;
+    if (count === lastUnresolvedCount) return;
+    lastUnresolvedCount = count;
+    window.webkit?.messageHandlers?.agentShelfEditor?.postMessage({ nonce: config.nonce, kind: 'universalStatus', count });
+  }
+  const runtime = shared.create({ document: manifest, pagePath: config.pagePath, assetBaseURL, routeMode: config.routeMode, onStatus: reportStatus });
+  let routePaused = false, reportedRoute = null;
+  function checkRoute() {
+    if (destroyed) return false;
+    if (config.routeMode === 'declared') return true;
+    const path = shared.pageForLocation(assetBaseURL, manifest);
+    if (!routePaused && path === shared.routePath(config.pagePath)) return true;
+    routePaused = true;
+    // Keep already-posted old-page edits; do not read a newly rendered DOM into
+    // the old page's selection. Native validates/remounts the new route.
+    active = null; if (panel) panel.hidden = true; if (outline) outline.hidden = true;
+    runtime.apply();
+    if (reportedRoute !== path) {
+      reportedRoute = path;
+      window.webkit?.messageHandlers?.agentShelfEditor?.postMessage({ nonce: config.nonce, kind: 'universalRoute', path });
+    }
+    return false;
+  }
+  const routeTimer = editing && config.routeMode !== 'declared' ? setInterval(checkRoute, 100) : null;
+  window.addEventListener('hashchange', checkRoute); window.addEventListener('popstate', checkRoute);
+  const patchKey = anchor => shared.keyFor(anchor);
+  function uuid() {
+    if (crypto.randomUUID) return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16)); bytes[6] = (bytes[6] & 15) | 64; bytes[8] = (bytes[8] & 63) | 128;
+    const hex = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+    return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+  }
+  function existingPatch(anchor) {
+    return manifest.patches.find(patch => shared.routePath(patch.pagePath) === shared.routePath(config.pagePath) && patchKey(patch.anchor) === patchKey(anchor));
+  }
+  function retainRegisteredAssets(value) { value.assets = Array.from(assetRegistry.values()); return value; }
+  function post() {
+    const value = serialise();
+    if (value === lastPosted || !editing || destroyed) return;
+    lastPosted = value;
+    window.webkit?.messageHandlers?.agentShelfEditor?.postMessage({ nonce: config.nonce, id: '/__universal/document', value });
+  }
+  function checkpoint(key) {
+    const now = performance.now();
+    if (key !== lastHistoryKey || now - lastHistoryTime > 750) {
+      history.push(serialise()); if (history.length > 100) history.shift();
+    }
+    lastHistoryKey = key; lastHistoryTime = now; future.length = 0;
+  }
+  function checkpointState() { return { value: serialise(), history: history.slice(), future: future.slice(), key: lastHistoryKey, time: lastHistoryTime }; }
+  function budgetAllowsChange(previous) {
+    const keyCount = value => value && typeof value === 'object' ? Object.keys(value).length + Object.values(value).reduce((sum, child) => sum + keyCount(child), 0) : 0;
+    // Native uses pretty-printed JSON with an extra space around separators.
+    // Reserve that overhead; Native remains the final authoritative validator.
+    if (encode(JSON.stringify(manifest, null, 2)) + 2 * keyCount(manifest) + 1 <= (config.maximumManifestBytes || 1024 * 1024)) return true;
+    manifest = retainRegisteredAssets(JSON.parse(previous.value)); history.splice(0, history.length, ...previous.history); future.splice(0, future.length, ...previous.future);
+    lastHistoryKey = previous.key; lastHistoryTime = previous.time;
+    message.textContent = '本页修改已达到草稿大小上限'; return false;
+  }
+  function currentValue() {
+    if (!active?.textEnabled) return '';
+    return existingPatch(active.anchor)?.text ?? active.anchor.exact;
+  }
+  function input() {
+    if (!checkRoute() || !active?.textEnabled || !textarea || !canText) return;
+    const value = textarea.value;
+    if (encode(value) > maximumBytes || value.includes('\0')) { textarea.value = currentValue(); message.textContent = '文字超出大小限制或包含不支持的空字符'; return; }
+    if (value === currentValue()) return;
+    const previous = checkpointState(); checkpoint(patchKey(active.anchor));
+    let patch = existingPatch(active.anchor);
+    if (!patch) {
+      patch = { id: uuid(), pagePath: config.pagePath, anchor: JSON.parse(JSON.stringify(active.anchor)) };
+      manifest.patches.push(patch);
+    }
+    if (value === patch.anchor.exact) {
+      delete patch.text;
+      if (!patch.style && !patch.imageAsset && !patch.position) manifest.patches = manifest.patches.filter(item => item !== patch);
+    } else patch.text = value;
+    if (!budgetAllowsChange(previous)) { textarea.value = currentValue(); return; }
+    message.textContent = '文字修改已保留在草稿'; runtime.setDocument(manifest); post(); reposition();
+  }
+  function close() { if (active) input(); active = null; if (panel) panel.hidden = true; if (outline) outline.hidden = true; }
+  function reposition() {
+    if (!active || !panel) return;
+    // The selected node may have been replaced by a framework render. Keep the
+    // textarea and draft alive; never serialize unrelated replacement content.
+    const node = active.node;
+    if (!node.isConnected) { outline.hidden = true; return; }
+    let rect;
+    if (node.nodeType === Node.ELEMENT_NODE) rect = node.getBoundingClientRect();
+    else { const range = document.createRange(); range.selectNodeContents(node); rect = range.getBoundingClientRect(); }
+    outline.hidden = false; Object.assign(outline.style, { left: rect.left - 3 + 'px', top: rect.top - 3 + 'px', width: Math.max(1, rect.width) + 6 + 'px', height: Math.max(1, rect.height) + 6 + 'px' });
+    const width = Math.min(400, Math.max(260, innerWidth - 24));
+    const top = Math.max(12, Math.min(rect.bottom + 10, innerHeight - 240));
+    Object.assign(panel.style, { width: width + 'px', left: Math.max(12, Math.min(rect.left, innerWidth - width - 12)) + 'px', top: top + 'px' });
+  }
+  function elementAnchor() { return active ? { selector: active.anchor.selector, tag: active.anchor.tag } : null; }
+  function syncTypography() {
+    if (!typography || !active) return;
+    const style = existingPatch(elementAnchor())?.style || {};
+    for (const control of typography.querySelectorAll('[data-property]')) {
+      const key = control.dataset.property;
+      control.value = style[key] === undefined ? (key === 'color' ? '#111111' : '') : String(style[key]);
+    }
+  }
+  function styleInput(event) {
+    if (!checkRoute() || !canTypography || !active || active.isImage) return;
+    const property = event.target.dataset.property;
+    if (!['font', 'fontSize', 'color', 'alignment', 'weight'].includes(property)) return;
+    const anchor = elementAnchor(), previous = existingPatch(anchor);
+    const style = { ...(previous?.style || {}) }, value = event.target.value;
+    if (!value) delete style[property];
+    else if (property === 'fontSize' || property === 'weight') {
+      const number = Number(value);
+      if (!Number.isFinite(number) || (property === 'fontSize' && (number < 8 || number > 200)) || (property === 'weight' && (number < 100 || number > 900 || number % 100 !== 0))) return;
+      style[property] = number;
+    } else {
+      if (property === 'font' && !['system', 'sansSerif', 'serif', 'monospace'].includes(value)) return;
+      if (property === 'alignment' && !['left', 'center', 'right', 'justify'].includes(value)) return;
+      if (property === 'color' && !/^#[\da-f]{6}([\da-f]{2})?$/i.test(value)) return;
+      style[property] = value;
+    }
+    const saved = checkpointState(); checkpoint('style:' + patchKey(anchor));
+    let patch = previous;
+    if (!patch && Object.keys(style).length) { patch = { id: uuid(), pagePath: config.pagePath, anchor }; manifest.patches.push(patch); }
+    if (patch) {
+      if (Object.keys(style).length) patch.style = style;
+      else { delete patch.style; if (patch.text === undefined && !patch.imageAsset && !patch.position) manifest.patches = manifest.patches.filter(item => item !== patch); }
+    }
+    if (!budgetAllowsChange(saved)) { syncTypography(); return; }
+    runtime.setDocument(manifest); message.textContent = '样式修改已保留在草稿'; post(); reposition();
+  }
+  function open(anchor, node, styleOnly = false) {
+    if (!checkRoute() || !editing || !node?.isConnected) return false;
+    const legacy = node.parentElement?.closest('[data-agentshelf-field]');
+    const isImage = node.nodeType === Node.ELEMENT_NODE && node.localName === 'img';
+    const textEnabled = canText && node.nodeType === Node.TEXT_NODE && !styleOnly && !legacy;
+    if (isImage ? !canImages : (!textEnabled && !canTypography)) return false;
+    close();
+    const patch = existingPatch(anchor);
+    active = { anchor: JSON.parse(JSON.stringify(patch?.anchor || anchor)), node, textEnabled, isImage, token: uuid() };
+    panel.querySelector('.head span').textContent = isImage ? '替换图片' : (canTypography ? '编辑文字与样式' : '编辑文字');
+    textarea.hidden = !textEnabled; typography.hidden = !canTypography || isImage; imageTools.hidden = !isImage;
+    textarea.value = currentValue(); message.textContent = isImage ? '支持 PNG、JPEG、WebP；图片框和替代文字保持原样' : (textEnabled ? '修改自动保留；字体和样式作用于此文字所在元素' : '字体和样式作用于此文字所在元素'); panel.hidden = false; syncTypography(); reposition();
+    if (textEnabled) { textarea.focus(); textarea.setSelectionRange(textarea.value.length, textarea.value.length); }
+    lastHistoryKey = ''; return true;
+  }
+  function textAtEvent(event) {
+    const range = document.caretRangeFromPoint?.(event.clientX, event.clientY);
+    const node = range?.startContainer;
+    const candidates = runtime.discoverText();
+    return candidates.find(item => item.node === node) || candidates.find(item => event.target === item.node.parentElement && candidates.filter(other => other.node.parentElement === event.target).length === 1);
+  }
+  function handleDoubleClick(event) {
+    if (host?.contains(event.target)) return;
+    if (event.target instanceof Element && event.target.closest('[data-agentshelf-field]')) return;
+    const target = textAtEvent(event);
+    if (target && open(target.anchor, target.node)) { event.preventDefault(); event.stopPropagation(); }
+  }
+  function selectLegacyStyle(event) {
+    if (!canTypography || !(event.target instanceof Element) || !event.target.closest('[data-agentshelf-field]')) return;
+    const target = textAtEvent(event);
+    if (target) open(target.anchor, target.node, true);
+  }
+  function selectImage(event) {
+    if (!canImages || !(event.target instanceof Element)) return;
+    const node = event.target.closest('img'), target = runtime.discoverImages().find(item => item.node === node);
+    if (target && open(target.anchor, target.node)) { event.preventDefault(); event.stopPropagation(); }
+  }
+  function imageData(dataURL) {
+    if (typeof dataURL !== 'string') return null;
+    const match = dataURL.match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/);
+    if (!match || match[2].length % 4 !== 0) return null;
+    const bytes = match[2].length / 4 * 3 - (match[2].endsWith('==') ? 2 : match[2].endsWith('=') ? 1 : 0);
+    return bytes > 0 && bytes <= (config.maximumAssetBytes || 5 * 1024 * 1024) ? { mimeType: match[1], byteCount: bytes } : null;
+  }
+  function requestImage(dataURL) {
+    if (!checkRoute() || !canImages || !active?.isImage || !imageData(dataURL)) { if (message) message.textContent = '请选择不超过 5 MiB 的 PNG、JPEG 或 WebP 图片'; return null; }
+    if (pendingAssets.size >= 8) { message.textContent = '请等待正在导入的图片'; return null; }
+    const requestID = uuid();
+    pendingAssets.set(requestID, { anchor: JSON.parse(JSON.stringify(active.anchor)), node: active.node, token: active.token, pagePath: config.pagePath });
+    active.latestImageRequest = requestID; message.textContent = '正在验证并导入图片…';
+    window.webkit?.messageHandlers?.agentShelfEditor?.postMessage({ nonce: config.nonce, kind: 'universalAsset', requestID, dataURL });
+    return requestID;
+  }
+  function readImage() {
+    const file = imageInput.files?.[0]; imageInput.value = '';
+    if (!file || !active?.isImage) return;
+    const extensions = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
+    const mimeType = file.type || extensions[file.name.split('.').pop().toLowerCase()];
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(mimeType) || file.size <= 0 || file.size > (config.maximumAssetBytes || 5 * 1024 * 1024)) { message.textContent = '请选择不超过 5 MiB 的 PNG、JPEG 或 WebP 图片'; return; }
+    const token = active.token, reader = new FileReader();
+    reader.onload = () => { if (active?.token === token) requestImage(reader.result); };
+    reader.onerror = () => { if (active?.token === token) message.textContent = '无法读取图片，原图保持不变'; };
+    reader.readAsDataURL(file.type ? file : new Blob([file], { type: mimeType }));
+  }
+  function receiveAsset(requestID, descriptor, dataURL) {
+    const request = pendingAssets.get(requestID);
+    if (!request || !descriptor || !imageData(dataURL)) return false;
+    const mime = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' }, data = imageData(dataURL);
+    if (!/^[\da-f]{64}$/.test(descriptor.id) || descriptor.path !== 'agentshelf-assets/' + descriptor.id + '.' + mime[descriptor.mimeType] || descriptor.mimeType !== data.mimeType || descriptor.byteCount !== data.byteCount || ![descriptor.width, descriptor.height, descriptor.byteCount].every(Number.isInteger) || descriptor.width < 1 || descriptor.height < 1 || descriptor.width > 8192 || descriptor.height > 8192 || descriptor.width * descriptor.height > 16000000) return false;
+    const asset = { id: descriptor.id, path: descriptor.path, mimeType: descriptor.mimeType, width: descriptor.width, height: descriptor.height, byteCount: descriptor.byteCount };
+    const known = assetRegistry.get(asset.id);
+    if (known && Object.keys(asset).some(key => known[key] !== asset[key])) return false;
+    if (!known && (assetRegistry.size >= 128 || Array.from(assetRegistry.values()).reduce((sum, value) => sum + value.byteCount, asset.byteCount) > 32 * 1024 * 1024)) return false;
+    pendingAssets.delete(requestID); assetRegistry.set(asset.id, asset); retainRegisteredAssets(manifest);
+    // Native has already registered this descriptor. Keep that registry even if
+    // the user's selection has moved, but never apply a stale replacement.
+    if (!checkRoute() || !active?.isImage || active.token !== request.token || active.latestImageRequest !== requestID || active.node !== request.node || !request.node.isConnected || patchKey(active.anchor) !== patchKey(request.anchor)) return false;
+    const saved = checkpointState(); lastHistoryKey = ''; checkpoint('image:' + patchKey(request.anchor));
+    let patch = existingPatch(request.anchor);
+    if (!patch) { patch = { id: uuid(), pagePath: request.pagePath, anchor: request.anchor }; manifest.patches.push(patch); }
+    patch.imageAsset = asset.id;
+    if (!budgetAllowsChange(saved)) return false;
+    runtime.setAssetPreview(asset.id, dataURL); runtime.setDocument(manifest); message.textContent = '图片替换已保留在草稿'; post(); reposition(); return true;
+  }
+  function receiveAssetFailure(requestID, reason) {
+    const request = pendingAssets.get(requestID); if (!request) return false;
+    pendingAssets.delete(requestID);
+    if (active?.token === request.token && active.latestImageRequest === requestID && message) message.textContent = typeof reason === 'string' && reason.length <= 1024 ? reason : '图片导入失败，原图保持不变';
+    return true;
+  }
+  function undo() {
+    if (!checkRoute() || !editing || !history.length) return false;
+    future.push(serialise()); manifest = retainRegisteredAssets(JSON.parse(history.pop())); lastHistoryKey = ''; runtime.setDocument(manifest);
+    if (active) { textarea.value = currentValue(); syncTypography(); } post(); return true;
+  }
+  function redo() {
+    if (!checkRoute() || !editing || !future.length) return false;
+    history.push(serialise()); manifest = retainRegisteredAssets(JSON.parse(future.pop())); lastHistoryKey = ''; runtime.setDocument(manifest);
+    if (active) { textarea.value = currentValue(); syncTypography(); } post(); return true;
+  }
+  function install() {
+    if (!editing || destroyed) return;
+    host = document.createElement('div'); host.dataset.agentshelfEditorUi = 'true';
+    host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
+    const shadow = host.attachShadow({ mode: 'closed' });
+    // Static chrome only: website/user text is assigned via textarea.value.
+    shadow.innerHTML = `<style>:host{all:initial;font:13px -apple-system,BlinkMacSystemFont,sans-serif;color:#111}*{box-sizing:border-box}[hidden]{display:none!important}.outline{position:fixed;border:2px solid #087ea4;border-radius:3px;pointer-events:none}.panel{position:fixed;pointer-events:auto;background:white;border:1px solid #b7c1c8;border-radius:10px;padding:12px;box-shadow:0 8px 28px #0003;max-height:calc(100vh - 24px);overflow:auto}.head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-weight:600}button,select,input{font:inherit;color:#111;background:#f2f5f7;border:1px solid #a8b0b8;border-radius:5px;padding:4px 6px}button{cursor:pointer}textarea{display:block;width:100%;min-height:110px;resize:vertical;color:#111;background:white;font:14px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;padding:8px;border:1px solid #8a959e;border-radius:5px;white-space:pre-wrap}.typography{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}.typography label{display:flex;flex-direction:column;gap:3px}.typography input,.typography select{width:100%;min-height:28px}.message{margin-top:8px;line-height:1.4;color:#111}</style><div class="outline" hidden></div><section class="panel" hidden aria-label="AgentShelf 文字编辑"><div class="head"><span>编辑文字与样式</span><button type="button">完成</button></div><textarea aria-label="文字内容" spellcheck="true"></textarea><div class="typography" hidden><label>字体<select data-property="font"><option value="">原字体</option><option value="system">系统字体</option><option value="sansSerif">无衬线</option><option value="serif">衬线</option><option value="monospace">等宽</option></select></label><label>字号（px）<input data-property="fontSize" type="number" min="8" max="200" step="1" placeholder="原字号"></label><label>文字颜色<input data-property="color" type="color" value="#111111"></label><label>对齐<select data-property="alignment"><option value="">原对齐</option><option value="left">左对齐</option><option value="center">居中</option><option value="right">右对齐</option><option value="justify">两端对齐</option></select></label><label>粗细<select data-property="weight"><option value="">原粗细</option><option value="100">100</option><option value="200">200</option><option value="300">300</option><option value="400">400 正常</option><option value="500">500</option><option value="600">600</option><option value="700">700 粗体</option><option value="800">800</option><option value="900">900</option></select></label></div><div class="message" role="status"></div></section>`;
+    panel = shadow.querySelector('.panel'); textarea = shadow.querySelector('textarea'); outline = shadow.querySelector('.outline'); message = shadow.querySelector('.message'); typography = shadow.querySelector('.typography');
+    imageTools = document.createElement('div'); imageTools.hidden = true;
+    imageTools.innerHTML = '<button type="button">替换图片…</button><input type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" hidden>';
+    imageInput = imageTools.querySelector('input'); imageTools.querySelector('button').addEventListener('click', () => imageInput.click()); imageInput.addEventListener('change', readImage);
+    panel.insertBefore(imageTools, typography);
+    shadow.querySelector('.head span').textContent = canTypography ? '编辑文字与样式' : '编辑文字';
+    typography.addEventListener('input', styleInput);
+    textarea.addEventListener('input', input);
+    textarea.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { close(); event.preventDefault(); }
+      else if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'z') { event.preventDefault(); event.shiftKey ? redo() : undo(); }
+      event.stopPropagation();
+    });
+    shadow.querySelector('button').addEventListener('click', close);
+    document.documentElement.append(host);
+    document.addEventListener('dblclick', handleDoubleClick, true);
+    document.addEventListener('click', selectLegacyStyle, true);
+    document.addEventListener('click', selectImage, true);
+    document.addEventListener('pointerdown', outside, true);
+    window.addEventListener('scroll', reposition, true); window.addEventListener('resize', reposition);
+  }
+  function outside(event) { if (active && !event.composedPath().includes(host)) close(); }
+  const api = Object.freeze({
+    collect() { if (!checkRoute() || !editing) return []; if (active) input(); const value = serialise(); return value === baseline ? [] : [{ id: '/__universal/document', value, nonce: config.nonce }]; },
+    discover() { return runtime.discoverText().map(({ anchor, value, rect }) => ({ anchor, value, rect })); },
+    discoverImages() { return runtime.discoverImages().map(({ anchor, src, alt }) => ({ anchor, src, alt })); },
+    select(anchor) {
+      const candidate = runtime.discoverText().find(item => patchKey(item.anchor) === patchKey(anchor)) || (canImages ? runtime.discoverImages().find(item => patchKey(item.anchor) === patchKey(anchor)) : null);
+      return candidate ? open(candidate.anchor, candidate.node) : false;
+    },
+    undo, redo, requestImage, receiveAsset, receiveAssetFailure,
+    setTypography(value) {
+      if (!canTypography || !active || active.isImage || !value || typeof value !== 'object') return false;
+      for (const property of ['font', 'fontSize', 'color', 'alignment', 'weight']) {
+        if (Object.prototype.hasOwnProperty.call(value, property)) styleInput({ target: { dataset: { property }, value: value[property] == null ? '' : String(value[property]) } });
+      }
+      syncTypography(); return true;
+    },
+    capabilities() { return { text: canText, typography: canTypography, images: canImages }; },
+    status() { return runtime.status(); },
+    // Native uses this after accepting/undoing an independently validated model.
+    replaceDocument(value) { close(); for (const asset of value.assets) assetRegistry.set(asset.id, asset); manifest = retainRegisteredAssets(JSON.parse(JSON.stringify(value))); history.length = 0; future.length = 0; lastHistoryKey = ''; lastPosted = serialise(); baseline = serialise(); runtime.setDocument(manifest); },
+    destroy() {
+      close(); destroyed = true; runtime.destroy(); host?.remove();
+      clearInterval(routeTimer); window.removeEventListener('hashchange', checkRoute); window.removeEventListener('popstate', checkRoute);
+      pendingAssets.clear();
+      document.removeEventListener('dblclick', handleDoubleClick, true); document.removeEventListener('click', selectLegacyStyle, true); document.removeEventListener('click', selectImage, true); document.removeEventListener('pointerdown', outside, true);
+      window.removeEventListener('scroll', reposition, true); window.removeEventListener('resize', reposition);
+    }
+  });
+  Object.defineProperty(window, '__agentShelfUniversalEditor', { value: api, configurable: true });
+  if (!window.__agentShelfEditor) Object.defineProperty(window, '__agentShelfEditor', { value: api, configurable: true });
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', install, { once: true }); else install();
+})();

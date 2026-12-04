@@ -264,7 +264,7 @@ struct WebsiteCanvasView: View {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(editor.location?.displayName ?? "网页文字编辑器").font(.headline).lineLimit(1).truncationMode(.middle)
-                    Text(editor.loading || catalogLoading ? "正在准备网站…" : editor.hasChanges ? "\(editor.changes.count) 处文案改动" : "点击网页中的文字开始编辑").font(.caption).foregroundStyle(.black)
+                    Text(editor.loading || catalogLoading ? "正在准备网站…" : editor.hasChanges ? "\(editor.changes.count) 处网页改动" : "双击网页文字编辑；兼容文字框可单击").font(.caption).foregroundStyle(.black)
                 }
                 Spacer()
                 Button(editor.editing ? "预览模式" : "编辑文字") { Task { await editor.toggleEditing() } }.disabled(editor.preview == nil || editor.publishing || editor.loading || catalogLoading)
@@ -304,6 +304,10 @@ struct WebsiteCanvasView: View {
                 startedAt: browser.requestStartedAt, timeout: browser.requestTimeout, compact: true)
         }
         if editor.publishing { ProgressView("正在写回来源…").padding(8) }
+        if editor.unresolvedEditCount > 0 {
+            Text("有 \(editor.unresolvedEditCount) 处修改暂时找不到唯一匹配位置，草稿仍保留。请核对页面及来源变化。")
+                .font(.caption).foregroundStyle(.orange).padding(10).frame(maxWidth: .infinity, alignment: .leading)
+        }
         if let error = editor.error {
             HStack(alignment: .top) { Image(systemName: "exclamationmark.bubble"); Text(error).textSelection(.enabled); Spacer(); Button { editor.error = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }
                 .font(.caption).foregroundStyle(.orange).padding(12).background(.orange.opacity(0.06))
@@ -401,7 +405,7 @@ struct WebsiteCanvasView: View {
             if editor.location?.kind == .github {
                 BlackPlaceholderTextField("提交说明", text: $commitMessage).textFieldStyle(.roundedBorder)
             }
-            Text(editor.location?.kind == .github ? "提交成功后，将由仓库现有工作流处理网站发布。" : "会更新选中项目的正式文案文件；Git 提交和部署可由 Agent 继续处理。")
+            Text(editor.location?.kind == .github ? "提交成功后，将由仓库现有工作流处理网站发布。" : "会更新选中项目的网页内容及受管理文件；Git 提交和部署可由 Agent 继续处理。")
                 .font(.caption).foregroundStyle(.black)
             HStack { Button("返回编辑") { editor.reviewing = false }; Spacer(); Button(editor.submissionLabel) { Task { await editor.submit(message: commitMessage) } }.buttonStyle(.borderedProminent) }
         }.padding(22).frame(width: 610, height: 560)

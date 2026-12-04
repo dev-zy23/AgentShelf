@@ -1,5 +1,19 @@
 # AgentShelf 验证记录
 
+## 0.1.6 通用网页编辑基础
+
+2026-12-05。网站层 91、应用层 119、核心层 5 项通过；GitHub 来源、目录、安装与进程测试也已覆盖。新增独立普通网页夹具，不依赖业务栏目或 content.json。
+
+| 项目 | 已验证行为 |
+| --- | --- |
+| 真实 WebKit | 21 项运行时测试：DOM 文字节点、中文换行、混合链接、重复文字、框架重绘、下拉菜单、只读隔离、module/JSON、冷启动发布运行时、路由/Unicode 和失配恢复提示 |
+| 原生整合 | 6 项真实 LocalFolder → Model → SwiftUI → WKWebView 测试；无 main 页面、模块及 fetch 200、嵌套目录、SPA query、页面独立编辑、本地提交及 Agent 回执后同一 WebView 继续编辑 |
+| 共享模型和草稿 | 受限 schema、未知键拒绝、undo/redo、仅访问路由不变脏、导入后撤销不发布未引用图片、推进基准保留批准目录；高级草稿单独 v2 保存，旧根目录草稿原字节保留 |
+| 两来源 | 临时文件夹整包写入/重开、失败回滚、目录及资源冲突、symlink 防护；fake GitHub 精确 expectedHeadOid 单次提交、账号变化、认证/权限、超限及未知写入结果不重试 |
+| 实际 CLI | 隔离目录执行 drafts、show、context、submit、status 和重复已完成提交；正式 manifest/runtime/HTML 引用落盘，回执带资源基准；本地保存不冒充部署成功 |
+
+通用预览只加载所选快照中的本地资源，不执行构建或服务器命令。需外部 CDN/API、SSR、Shadow DOM 或 Canvas 的页面不保证完整呈现和识别；生产 CSP 保持项目原策略。所有写入验证使用临时目录或 fake GitHub，未提交真实网站。
+
 ## 0.1.5 重新读取来源
 
 2026-12-05。`WebsiteEditorModelTests` 19 项全部通过，含 7 项新增回归。真实临时文件夹中修改 CSS/JS 后刷新可取得新代码，保留当前页和草稿；读取次数与最新 head/resources 已核对。文案冲突不更新旧基准，不替换原草稿页面；失败、超时、取消和存在旧缓存的 fake GitHub 读取均不冒充刷新成功。未写真实网站或用户草稿。

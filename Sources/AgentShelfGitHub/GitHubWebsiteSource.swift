@@ -3,7 +3,7 @@ import CryptoKit
 import AgentShelfCore
 import AgentShelfWebsite
 
-/// A content.json static site read from one immutable Git commit, with a single-file CAS write.
+/// Renderable website resources read from one immutable Git commit.
 public actor GitHubWebsiteSource: WebsiteProjectSource {
     public nonisolated let location: WebsiteLocation
     private let service: GitHubService
@@ -12,13 +12,16 @@ public actor GitHubWebsiteSource: WebsiteProjectSource {
     private let branch: String
     private let cacheDirectory: URL
     private let timeout: TimeInterval
+    private let assetStore: WebsiteAssetStore
 
     public init(service: GitHubService = GitHubService(), accountID: Int64, repository: String, branch: String,
-                cacheDirectory: URL = AppPaths.cacheDirectory, timeout: TimeInterval = 60) {
+                cacheDirectory: URL = AppPaths.cacheDirectory, timeout: TimeInterval = 60,
+                assetStore: WebsiteAssetStore = WebsiteAssetStore()) {
         self.service = service; self.accountID = accountID; self.repository = repository; self.branch = branch
         self.location = .github(accountID: accountID, repository: repository, branch: branch)
         self.cacheDirectory = cacheDirectory.appendingPathComponent("website-github", isDirectory: true)
         self.timeout = timeout.isFinite ? max(0.05, min(120, timeout)) : 60
+        self.assetStore = assetStore
     }
 
     public func load() async throws -> WebsiteSnapshot {
@@ -66,6 +69,10 @@ public actor GitHubWebsiteSource: WebsiteProjectSource {
     }
 
     public func save(content: String, expectedRevision: String, message: String) async throws -> WebsiteSaveReceipt {
+        try await save(content: content, expectedRevision: expectedRevision, baseline: nil, message: message)
+    }
+
+    public func save(content: String, expectedRevision: String, baseline: WebsiteWriteBaseline?, message: String) async throws -> WebsiteSaveReceipt {
         try validateLocation()
         guard validSHA(expectedRevision) else { throw WebsiteSourceError.changed }
         guard content.utf8.count <= WebsiteLimits.contentBytes else { throw WebsiteSourceError.oversized }
@@ -73,12 +80,20 @@ public actor GitHubWebsiteSource: WebsiteProjectSource {
         guard !message.isEmpty, message.utf8.count <= 4_096 else { throw GitHubError.invalidInput }
         let deadline = deadline()
         try await verifyAccount(deadline)
-        let old = try await capture(deadline: deadline, includeResources: false)
+        let old = try await capture(deadline: deadline, includeResources: baseline != nil || UniversalWebsitePublication.requiresBundle(content: content))
         guard old.revision == expectedRevision else { throw WebsiteSourceError.changed }
         let document = try WebsiteDocument(content: content, originalContent: old.content)
         try document.validateForSaving()
         let validated = try document.encodedContent()
         guard validated.utf8.count <= WebsiteLimits.contentBytes else { throw WebsiteSourceError.oversized }
+        if UniversalWebsitePublication.requiresBundle(content: validated) || UniversalWebsitePublication.requiresBundle(content: old.content) {
+            guard let baseline else { throw UniversalWebsitePublicationError.missingBaseline }
+            let snapshot = WebsiteSnapshot(location: location, contentPath: old.contentPath, resourceRoot: old.resourceRoot,
+                revision: old.revision, headRevision: old.head, content: old.content, resources: old.resources)
+            guard baseline.headRevision == old.head, baseline == WebsiteWriteBaseline(snapshot: snapshot) else { throw WebsiteSourceError.changed }
+            let package = try await UniversalWebsitePublication.build(snapshot: snapshot, content: validated, assetStore: assetStore)
+            return try await savePackage(package, content: validated, captured: old, message: message, deadline: deadline)
+        }
         try await verifyAccount(deadline)
         let inputDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("AgentShelf-WebsiteSave-" + UUID().uuidString)
         let input = inputDirectory.appendingPathComponent("request.json")
@@ -112,6 +127,70 @@ public actor GitHubWebsiteSource: WebsiteProjectSource {
             if failure.statusCode == 403 || failure.statusCode == 404 { throw WebsiteSourceError.notWritable }
             throw WebsiteSourceError.unconfirmedSave
         } catch { throw WebsiteSourceError.unconfirmedSave }
+    }
+
+    private func savePackage(_ package: UniversalWebsitePublication.Package, content: String,
+                             captured: Captured, message: String, deadline: TimeInterval) async throws -> WebsiteSaveReceipt {
+        let prefix = captured.resourceRoot.isEmpty ? "" : captured.resourceRoot + "/"
+        let additions = package.files.keys.sorted().map { ["path": prefix + $0, "contents": package.files[$0]!.base64EncodedString()] }
+        let query = "mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid url}}}"
+        let payload: [String: Any] = ["query": query, "variables": ["input": [
+            "branch": ["repositoryNameWithOwner": repository, "refName": branch],
+            "expectedHeadOid": captured.head, "message": ["headline": message],
+            "clientMutationId": UUID().uuidString, "fileChanges": ["additions": additions]
+        ]]]
+        let encoded = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        // A bounded first implementation deliberately fails before sending a
+        // large mutation instead of splitting it into partially published PUTs.
+        guard encoded.count <= 8 * 1_024 * 1_024 else { throw UniversalWebsitePublicationError.requestTooLarge }
+        try await verifyAccount(deadline)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AgentShelf-WebsiteBundle-" + UUID().uuidString)
+        let input = directory.appendingPathComponent("request.json")
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            try encoded.write(to: input, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: input.path)
+        } catch { try? FileManager.default.removeItem(at: directory); throw WebsiteSourceError.disk }
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Task.checkCancellation()
+        let budget = try remaining(deadline)
+        do {
+            let data = try await service.request(method: "POST", endpoint: "graphql", inputFile: input, timeout: budget)
+            guard let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw WebsiteSourceError.unconfirmedSave }
+            let result = (envelope["data"] as? [String: Any])?["createCommitOnBranch"] as? [String: Any]
+            let commit = result?["commit"] as? [String: Any]
+            if let sha = commit?["oid"] as? String, validSHA(sha),
+               let link = commit?["url"] as? String, let url = safeGitHubURL(link),
+               url.path.lowercased() == "/\(repository)/commit/\(sha)".lowercased() {
+                do { try await verifyAccount(deadline) } catch { throw WebsiteSourceError.unconfirmedSave }
+                let isUniversal = package.contentRelativePath == UniversalWebsitePublication.manifestPath
+                var object = Data("blob \(content.utf8.count)\0".utf8); object.append(contentsOf: content.utf8)
+                let revision = isUniversal ? sha : Insecure.SHA1.hash(data: object).map { String(format: "%02x", $0) }.joined()
+                let baseline = WebsiteWriteBaseline(headRevision: sha, resourceDigests: package.resultingResources.mapValues(UniversalWebsitePublication.digest))
+                cache(WebsiteSnapshot(location: location, contentPath: captured.contentPath, resourceRoot: captured.resourceRoot,
+                    revision: revision, headRevision: sha, content: content, resources: package.resultingResources))
+                return WebsiteSaveReceipt(location: location, revision: revision, commitSHA: sha, commitURL: url, writeBaseline: baseline)
+            }
+            if let errors = envelope["errors"] as? [[String: Any]], !errors.isEmpty {
+                for error in errors {
+                    let type = ((error["type"] as? String) ?? ((error["extensions"] as? [String: Any])?["code"] as? String) ?? "").uppercased()
+                    let message = (error["message"] as? String ?? "").lowercased()
+                    if type == "STALE_DATA" || (message.contains("expected") && (message.contains("head") || message.contains("oid"))) {
+                        throw WebsiteSourceError.changed
+                    }
+                    if type == "UNAUTHORIZED" { throw GitHubError.authentication }
+                    if ["FORBIDDEN", "NOT_FOUND"].contains(type) { throw WebsiteSourceError.notWritable }
+                }
+            }
+            throw WebsiteSourceError.unconfirmedSave
+        } catch let known as WebsiteSourceError { throw known }
+        catch let failure as GitHubRequestFailure {
+            if failure.statusCode == 409 { throw WebsiteSourceError.changed }
+            if failure.statusCode == 401 { throw GitHubError.authentication }
+            if failure.statusCode == 403 || failure.statusCode == 404 { throw WebsiteSourceError.notWritable }
+            throw WebsiteSourceError.unconfirmedSave
+        } catch let known as GitHubError where known == .authentication { throw known }
+        catch { throw WebsiteSourceError.unconfirmedSave }
     }
 
     public func publicationStatus(receipt: WebsiteSaveReceipt) async throws -> WebsitePublicationStatus {
@@ -174,68 +253,101 @@ public actor GitHubWebsiteSource: WebsiteProjectSource {
         guard validSHA(commit.sha), validSHA(commit.commit.tree.sha) else { throw GitHubError.invalidResponse }
         try await report(.init(stage: .listingFiles), progress: progress, deadline: deadline)
         let tree: WebsiteTree = try await get("repos/\(repository)/git/trees/\(commit.commit.tree.sha)", fields: ["recursive=1"], deadline: deadline)
-        guard !tree.truncated else { throw WebsiteSourceError.oversized }
-        guard tree.tree.count <= 100_000 else { throw WebsiteSourceError.oversized }
-        let candidates = ["public/content.json", "content.json"]
-        guard let contentEntry = candidates.compactMap({ path in tree.tree.first(where: { $0.path == path }) }).first,
-              contentEntry.type == "blob", ["100644", "100755"].contains(contentEntry.mode) else { throw WebsiteSourceError.unsupported }
-        let root = contentEntry.path == "public/content.json" ? "public" : ""
-        try await report(.init(stage: .readingContent, detail: contentEntry.path), progress: progress, deadline: deadline)
-        let contentData = try await blob(contentEntry, limit: WebsiteLimits.contentBytes, deadline: deadline)
-        guard let content = String(data: contentData, encoding: .utf8) else { throw WebsiteSourceError.invalidContent }
-        _ = try WebsiteDocument(content: content)
-        var resources: [String: Data] = [:]
-        if includeResources {
-            let entries = tree.tree.compactMap { entry -> (String, WebsiteTree.Entry)? in
-                guard entry.type == "blob", ["100644", "100755"].contains(entry.mode),
-                      let relative = relativeResource(entry.path, root: root),
-                      WebsiteLimits.resourceExtensions.contains(URL(fileURLWithPath: relative).pathExtension.lowercased()) else { return nil }
-                return (relative, entry)
-            }
-            guard entries.count <= WebsiteLimits.resourceCount else { throw WebsiteSourceError.oversized }
-            guard entries.contains(where: { $0.0 == "index.html" }) else { throw WebsiteSourceError.missingResource }
-            var declaredTotal = 0
-            for (_, entry) in entries {
-                guard let size = entry.size, size >= 0, size <= WebsiteLimits.resourceBytes,
-                      declaredTotal + size <= WebsiteLimits.totalResourceBytes else { throw WebsiteSourceError.oversized }
-                declaredTotal += size
-            }
-            guard Set(entries.map(\.0)).count == entries.count else { throw GitHubError.invalidResponse }
-            var size = 0, completed = 0
-            var pending: [(String, WebsiteTree.Entry)] = []
-            try await report(.init(stage: .downloadingResources, completed: 0, total: entries.count), progress: progress, deadline: deadline)
-            for (path, entry) in entries.sorted(by: { $0.0 < $1.0 }) {
-                // The cache belongs to this account/repository/branch. Reuse is
-                // still conditional on the captured tree's exact blob identity.
-                if let data = cachedResources[path], verifiedBlob(data, entry: entry) {
-                    resources[path] = data; size += data.count; completed += 1
-                    try await report(.init(stage: .downloadingResources, completed: completed, total: entries.count, detail: path), progress: progress, deadline: deadline)
-                } else { pending.append((path, entry)) }
-            }
-            try await withThrowingTaskGroup(of: DownloadedResource.self) { group in
-                var next = 0
-                func schedule() {
-                    let (path, entry) = pending[next]; next += 1
-                    group.addTask { [self] in
-                        let data = try await blob(entry, limit: WebsiteLimits.resourceBytes, deadline: deadline)
-                        return DownloadedResource(path: path, data: data)
-                    }
+        guard !tree.truncated, tree.tree.count <= 100_000 else { throw WebsiteSourceError.oversized }
+        try await report(.init(stage: .readingContent), progress: progress, deadline: deadline)
+        let blobs = tree.tree.filter { $0.type == "blob" && ["100644", "100755"].contains($0.mode) && safePath($0.path) }
+        var preloaded: [String: Data] = [:]
+        var selectedRoot: String?, legacyData: Data?
+        for candidate in ["public/content.json", "content.json"] {
+            guard let entry = blobs.first(where: { $0.path == candidate }), let size = entry.size, size <= WebsiteLimits.contentBytes else { continue }
+            let data = try await blob(entry, limit: WebsiteLimits.contentBytes, deadline: deadline)
+            preloaded[candidate] = data
+            if UniversalWebsitePublication.isLegacyContent(data) {
+                selectedRoot = candidate == "public/content.json" ? "public" : ""
+                legacyData = data
+                if !includeResources {
+                    guard let content = String(data: data, encoding: .utf8) else { throw WebsiteSourceError.invalidContent }
+                    _ = try WebsiteDocument(content: content)
+                    return Captured(head: commit.sha, contentPath: candidate, resourceRoot: selectedRoot!, revision: entry.sha, content: content, resources: [:])
                 }
-                for _ in 0..<min(3, pending.count) { schedule() }
-                do {
-                    while let result = try await group.next() {
-                        _ = try remaining(deadline)
-                        size += result.data.count
-                        guard size <= WebsiteLimits.totalResourceBytes, resources[result.path] == nil else { throw WebsiteSourceError.oversized }
-                        resources[result.path] = result.data; completed += 1
-                        try await report(.init(stage: .downloadingResources, completed: completed, total: entries.count, detail: result.path), progress: progress, deadline: deadline)
-                        if next < pending.count { schedule() }
-                    }
-                } catch { group.cancelAll(); throw error }
+                break
             }
         }
-        return Captured(head: commit.sha, contentPath: contentEntry.path, resourceRoot: root,
-                        revision: contentEntry.sha, content: content, resources: resources)
+        if selectedRoot == nil {
+            for root in UniversalWebsitePublication.rootCandidates {
+                let path = root.isEmpty ? "index.html" : root + "/index.html"
+                guard let entry = blobs.first(where: { $0.path == path }) else { continue }
+                let data: Data
+                if let cached = cachedResources["index.html"], verifiedBlob(cached, entry: entry) { data = cached }
+                else { data = try await blob(entry, limit: WebsiteLimits.resourceBytes, deadline: deadline) }
+                preloaded[path] = data
+                if UniversalWebsitePublication.isRenderableHTML(data) { selectedRoot = root; break }
+            }
+        }
+        guard let root = selectedRoot else { throw UniversalWebsitePublicationError.buildRequired }
+        let prefix = root.isEmpty ? "" : root + "/"
+        let designPath = prefix + UniversalWebsitePublication.manifestPath
+        let contentPath = prefix + "content.json"
+        if legacyData == nil { legacyData = preloaded[contentPath] }
+        let entries = blobs.compactMap { entry -> (String, WebsiteTree.Entry)? in
+            guard let relative = relativeResource(entry.path, root: root), UniversalWebsitePublication.isBrowserResource(relative) else { return nil }
+            return (relative, entry)
+        }
+        guard entries.count <= WebsiteLimits.resourceCount + 2 else { throw WebsiteSourceError.oversized }
+        guard entries.contains(where: { $0.0 == "index.html" }) else { throw WebsiteSourceError.missingResource }
+        var declaredTotal = 0
+        for (_, entry) in entries {
+            guard let size = entry.size, size >= 0, size <= WebsiteLimits.resourceBytes,
+                  declaredTotal + size <= WebsiteLimits.totalResourceBytes + 2 * WebsiteLimits.contentBytes else { throw WebsiteSourceError.oversized }
+            declaredTotal += size
+        }
+        guard Set(entries.map(\.0)).count == entries.count else { throw GitHubError.invalidResponse }
+        let metadataPaths: Set<String> = [contentPath, designPath]
+        let reportedTotal = entries.filter { !metadataPaths.contains($0.1.path) }.count
+        var resources: [String: Data] = [:], completed = 0
+        var pending: [(String, WebsiteTree.Entry)] = []
+        try await report(.init(stage: .downloadingResources, completed: 0, total: reportedTotal), progress: progress, deadline: deadline)
+        for (path, entry) in entries.sorted(by: { $0.0 < $1.0 }) {
+            if let data = preloaded[entry.path] {
+                resources[path] = data
+            } else if let data = cachedResources[path], verifiedBlob(data, entry: entry) {
+                resources[path] = data
+            } else { pending.append((path, entry)); continue }
+            if !metadataPaths.contains(entry.path) {
+                completed += 1
+                try await report(.init(stage: .downloadingResources, completed: completed, total: reportedTotal, detail: path), progress: progress, deadline: deadline)
+            }
+        }
+        try await withThrowingTaskGroup(of: DownloadedResource.self) { group in
+            var next = 0
+            func schedule() {
+                let (path, entry) = pending[next]; next += 1
+                group.addTask { [self] in
+                    let data = try await blob(entry, limit: WebsiteLimits.resourceBytes, deadline: deadline)
+                    return DownloadedResource(path: path, data: data)
+                }
+            }
+            for _ in 0..<min(3, pending.count) { schedule() }
+            do {
+                while let result = try await group.next() {
+                    _ = try remaining(deadline)
+                    guard resources[result.path] == nil else { throw GitHubError.invalidResponse }
+                    resources[result.path] = result.data
+                    if !metadataPaths.contains(prefix + result.path) {
+                        completed += 1
+                        try await report(.init(stage: .downloadingResources, completed: completed, total: reportedTotal, detail: result.path), progress: progress, deadline: deadline)
+                    }
+                    if next < pending.count { schedule() }
+                }
+            } catch { group.cancelAll(); throw error }
+        }
+        let identified = try UniversalWebsitePublication.document(resources: resources, legacy: resources["content.json"], design: resources[UniversalWebsitePublication.manifestPath])
+        resources.removeValue(forKey: identified.filename)
+        guard validResources(resources) else { throw WebsiteSourceError.oversized }
+        let revision: String
+        if identified.filename == "content.json", let entry = blobs.first(where: { $0.path == contentPath }) { revision = entry.sha }
+        else { revision = commit.sha }
+        return Captured(head: commit.sha, contentPath: prefix + identified.filename, resourceRoot: root, revision: revision, content: identified.content, resources: resources)
     }
 
     private func blob(_ entry: WebsiteTree.Entry, limit: Int, deadline: TimeInterval) async throws -> Data {
@@ -312,11 +424,13 @@ public actor GitHubWebsiteSource: WebsiteProjectSource {
         return safePath(relative) ? relative : nil
     }
     private func validContentPath(_ path: String, root: String) -> Bool {
-        (root == "public" && path == "public/content.json") || (root.isEmpty && path == "content.json")
+        UniversalWebsitePublication.rootCandidates.contains(root) &&
+            ["content.json", UniversalWebsitePublication.manifestPath].contains(root.isEmpty ? path : String(path.dropFirst(root.count + 1))) &&
+            (root.isEmpty || path.hasPrefix(root + "/")) && safePath(path)
     }
     private func validResources(_ values: [String: Data]) -> Bool {
         values.count <= WebsiteLimits.resourceCount && values["index.html"] != nil &&
-        values.allSatisfy { safePath($0.key) && WebsiteLimits.resourceExtensions.contains(URL(fileURLWithPath: $0.key).pathExtension.lowercased()) && $0.value.count <= WebsiteLimits.resourceBytes } &&
+        values.allSatisfy { UniversalWebsitePublication.isBrowserResource($0.key) && $0.value.count <= WebsiteLimits.resourceBytes } &&
         values.values.reduce(0, { $0 + $1.count }) <= WebsiteLimits.totalResourceBytes
     }
     private func safeWebURL(_ value: String) -> URL? {
