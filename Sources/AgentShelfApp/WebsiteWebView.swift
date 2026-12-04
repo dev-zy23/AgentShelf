@@ -419,7 +419,15 @@ struct WebsiteWebView: NSViewRepresentable {
           if (parent.getClientRects().length) {visible=true;break;}
         }
         if (!visible) visible=Array.from(document.querySelectorAll('img,svg,canvas,video')).some(el=>el.getBoundingClientRect().width>0);
-        if (!visible) return {ready:false,phase:'正在等待网页内容生成'};
+        // A deliberately empty static page is a valid canvas. Script-driven
+        // shells still wait for their actual content, preventing a blank first
+        // frame from being reported as ready before a renderer has finished.
+        const hasRenderer=Array.from(document.scripts).some(script=>{
+          const type=(script.getAttribute('type')||'').trim().toLowerCase();
+          // https://mimesniff.spec.whatwg.org/#javascript-mime-type
+          return !type || type==='module' || /^(?:application\/(?:x-)?(?:java|ecma)script|text\/(?:(?:x-)?(?:java|ecma)script|javascript1\.[0-5]|jscript|livescript))$/.test(type);
+        });
+        if (!visible && hasRenderer) return {ready:false,phase:'正在等待网页内容生成'};
         await Promise.race([new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))),new Promise(resolve=>setTimeout(resolve,100))]);
         return {ready:true,phase:'网页已就绪'};
         """#

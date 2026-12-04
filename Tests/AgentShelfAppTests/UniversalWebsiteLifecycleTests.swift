@@ -82,8 +82,8 @@ final class UniversalWebsiteLifecycleTests: XCTestCase {
     }
 
     private func evaluate(_ javascript: String, fixture: Fixture, arguments: [String: Any] = [:],
-                          world: WKContentWorld = .defaultClient) async throws -> Any? {
-        try await nativeWebView(fixture).callAsyncJavaScript(javascript, arguments: arguments, in: nil, contentWorld: world)
+                          world: WKContentWorld? = nil) async throws -> Any? {
+        try await nativeWebView(fixture).callAsyncJavaScript(javascript, arguments: arguments, in: nil, contentWorld: world ?? .defaultClient)
     }
 
     private func editHeading(_ value: String, fixture: Fixture) async throws {
@@ -145,6 +145,21 @@ final class UniversalWebsiteLifecycleTests: XCTestCase {
         XCTAssertEqual(trace?["module"] as? Bool, true)
         XCTAssertEqual(trace?["jsonStatus"] as? Int, 200)
         XCTAssertNil(fixture.editor.error)
+    }
+
+    func testDelayedScriptShellWaitsForRealContentRatherThanUsingTheEmptyStaticCanvasPath() async throws {
+        for type in ["", "text/javascript1.5", "application/x-javascript"] {
+            let fixture = try await fixture(files: ["index.html": """
+            <html><head><script type="\(type)">
+            setTimeout(()=>{const h=document.createElement('h1');h.id='heading';
+            h.textContent='脚本延迟生成的页面';document.body.append(h);},350);
+            </script></head><body></body></html>
+            """])
+            try await ready(fixture)
+            let heading = try await evaluate("return document.querySelector('#heading')?.textContent;", fixture: fixture)
+            XCTAssertEqual(heading as? String, "脚本延迟生成的页面", type)
+            XCTAssertFalse(fixture.editor.document?.isChanged ?? true)
+        }
     }
 
     func testNestedEntryKeepsItsRelativeModuleDataAndStyleBaseAcrossPageChanges() async throws {

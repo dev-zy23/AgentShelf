@@ -116,8 +116,8 @@ final class UniversalWebsiteAssetLifecycleTests: XCTestCase {
     }
 
     private func evaluate(_ javascript: String, window: NSWindow, arguments: [String: Any] = [:],
-                          world: WKContentWorld = .defaultClient) async throws -> Any? {
-        try await webView(window).callAsyncJavaScript(javascript, arguments: arguments, in: nil, contentWorld: world)
+                          world: WKContentWorld? = nil) async throws -> Any? {
+        try await webView(window).callAsyncJavaScript(javascript, arguments: arguments, in: nil, contentWorld: world ?? .defaultClient)
     }
 
     private func waitFor(_ condition: () async throws -> Bool, timeout: TimeInterval = 8,

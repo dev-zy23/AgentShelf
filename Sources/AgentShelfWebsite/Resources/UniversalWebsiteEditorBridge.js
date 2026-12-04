@@ -10,6 +10,7 @@
   const canTypography = editing && config.capabilities?.typography === true;
   const canImages = editing && config.capabilities?.images === true;
   const canPositioning = editing && config.capabilities?.positioning === true;
+  const canInsertion = editing && config.capabilities?.insertion === true;
   const maximumBytes = config.maximumTextBytes || 1024 * 1024;
   const encode = value => new TextEncoder().encode(value).length;
   const serialise = () => JSON.stringify(manifest);
@@ -18,6 +19,7 @@
   const pendingAssets = new Map();
   let active = null, panel = null, textarea = null, outline = null, message = null, host = null, typography = null, imageTools = null, imageInput = null, undoButton = null, redoButton = null;
   let positionTools = null, positionToggle = null, positionWidth = null, positionHint = null, moveHandle = null, widthHandle = null, positionMode = false, gesture = null, layoutTimer = null;
+  let insertionMode = false, insertionButton = null, insertionHint = null, removeInsertionButton = null;
   let lastPosted = serialise(), lastHistoryKey = '', lastHistoryTime = 0, destroyed = false;
   let baseline = serialise();
   const assetBaseURL = config.assetBaseURL || new URL(config.assetRootPath || './', document.baseURI).href;
@@ -43,6 +45,7 @@
     const path = shared.pageForLocation(assetBaseURL, manifest);
     if (!routePaused && path === shared.routePath(config.pagePath)) return true;
     routePaused = true;
+    cancelTextInsertion();
     cancelGesture(false, false);
     syncHistoryControls();
     // Keep already-posted old-page edits; do not read a newly rendered DOM into
@@ -68,6 +71,16 @@
     return manifest.patches.find(patch => shared.routePath(patch.pagePath) === shared.routePath(config.pagePath) && patchKey(patch.anchor) === patchKey(anchor));
   }
   function retainRegisteredAssets(value) { value.assets = Array.from(assetRegistry.values()); return value; }
+  function selectedInsertion(document = manifest) { return active?.insertionID ? document.insertions.find(item => item.id === active.insertionID && shared.routePath(item.pagePath) === shared.routePath(config.pagePath)) : null; }
+  function syncManagedSelection() {
+    if (removeInsertionButton) { removeInsertionButton.hidden = !active?.insertionID; removeInsertionButton.disabled = !selectedInsertion(); }
+    if (!active?.insertionID) return;
+    const node = runtime.insertionNode(active.insertionID); if (node) active.node = node;
+    const missing = !selectedInsertion() || !active.node?.isConnected;
+    textarea.disabled = missing;
+    for (const control of typography.querySelectorAll('input,select')) control.disabled = missing;
+    if (missing) { if (positionToggle) positionToggle.disabled = true; if (positionWidth) positionWidth.disabled = true; if (moveHandle) moveHandle.hidden = true; if (widthHandle) widthHandle.hidden = true; }
+  }
   function syncHistoryControls() {
     if (!undoButton || !redoButton) return;
     const unavailable = !editing || destroyed || routePaused;
@@ -75,7 +88,7 @@
     redoButton.disabled = unavailable || future.length === 0;
   }
   function post() {
-    syncHistoryControls();
+    syncHistoryControls(); syncManagedSelection();
     const value = serialise();
     if (value === lastPosted || !editing || destroyed) return;
     lastPosted = value;
@@ -101,13 +114,20 @@
   }
   function currentValue() {
     if (!active?.textEnabled) return '';
+    if (active.insertionID) return selectedInsertion()?.text ?? '';
     return existingPatch(active.anchor)?.text ?? active.anchor.exact;
   }
   function input() {
-    if (!checkRoute() || !active?.textEnabled || !textarea || !canText) return;
+    if (!checkRoute() || !active?.textEnabled || !textarea || (active.insertionID ? !canInsertion : !canText)) return;
     const value = textarea.value;
     if (encode(value) > maximumBytes || value.includes('\0')) { textarea.value = currentValue(); message.textContent = '文字超出大小限制或包含不支持的空字符'; return; }
     if (value === currentValue()) return;
+    if (active.insertionID) {
+      const insertion = selectedInsertion(); if (!insertion) return;
+      const previous = checkpointState(); checkpoint('insertion-text:' + active.insertionID); insertion.text = value;
+      if (!budgetAllowsChange(previous)) { textarea.value = currentValue(); return; }
+      runtime.setDocument(manifest); message.textContent = '新增文字已保留在草稿'; post(); reposition(); return;
+    }
     const previous = checkpointState(); checkpoint(patchKey(active.anchor));
     let patch = existingPatch(active.anchor);
     if (!patch) {
@@ -129,14 +149,12 @@
     const info = canPositioning ? positionInfo() : null;
     if (!active) return;
     const node = positionMode && info?.supported ? info.element : active.node;
-    if (!node.isConnected) { outline.hidden = true; return; }
+    if (!node?.isConnected) { outline.hidden = true; if (moveHandle) moveHandle.hidden = true; if (widthHandle) widthHandle.hidden = true; return; }
     let rect;
     if (node.nodeType === Node.ELEMENT_NODE) rect = node.getBoundingClientRect();
     else { const range = document.createRange(); range.selectNodeContents(node); rect = range.getBoundingClientRect(); }
     outline.hidden = false; Object.assign(outline.style, { left: rect.left - 3 + 'px', top: rect.top - 3 + 'px', width: Math.max(1, rect.width) + 6 + 'px', height: Math.max(1, rect.height) + 6 + 'px' });
-    const width = Math.min(400, Math.max(260, innerWidth - 24));
-    const top = Math.max(12, Math.min(rect.bottom + 10, innerHeight - 240));
-    Object.assign(panel.style, { width: width + 'px', left: Math.max(12, Math.min(rect.left, innerWidth - width - 12)) + 'px', top: top + 'px' });
+    const width = Math.min(400, Math.max(260, innerWidth - 24)); panel.style.width = width + 'px';
     if (positionTools) {
       positionTools.hidden = !canPositioning;
       positionToggle.disabled = !info?.supported;
@@ -150,10 +168,66 @@
         Object.assign(widthHandle.style, { left: rect.right - 7 + 'px', top: rect.top + rect.height / 2 - 12 + 'px' });
       }
     }
+    const top = Math.max(12, Math.min(rect.bottom + 10, innerHeight - panel.offsetHeight - 12));
+    Object.assign(panel.style, { left: Math.max(12, Math.min(rect.left, innerWidth - width - 12)) + 'px', top: top + 'px' });
+  }
+  function updateInsertionMode() {
+    if (insertionButton) { insertionButton.textContent = insertionMode ? '取消插入' : '插入文字'; insertionButton.setAttribute('aria-pressed', String(insertionMode)); }
+    if (insertionHint) { insertionHint.textContent = insertionMode ? '点击页面内容区放置文字，按 Esc 取消' : ''; insertionHint.hidden = !insertionMode; }
+  }
+  function cancelTextInsertion() { const wasActive = insertionMode; insertionMode = false; updateInsertionMode(); return wasActive; }
+  function beginTextInsertion() {
+    if (!canInsertion || !checkRoute()) return false;
+    close(); insertionMode = true; updateInsertionMode(); return true;
+  }
+  function selectInsertion(id) {
+    if (!canInsertion || !checkRoute() || typeof id !== 'string') return false;
+    const insertion = manifest.insertions.find(item => item.id === id && shared.routePath(item.pagePath) === shared.routePath(config.pagePath)), node = runtime.insertionNode(id);
+    if (!insertion || !node?.isConnected) return false;
+    close(); cancelTextInsertion();
+    active = { insertionID: id, anchor: { selector: '[data-agentshelf-insertion="' + id + '"]', tag: node.localName }, node, textEnabled: true, isImage: false, token: uuid() };
+    textarea.disabled = false; textarea.hidden = false; textarea.value = insertion.text; textarea.placeholder = '输入文字，可保留多行与空行';
+    typography.hidden = !canTypography; imageTools.hidden = true;
+    panel.querySelector('.head span').textContent = '编辑新增文字'; panel.hidden = false;
+    message.textContent = '文字自动保留；可修改样式，或删除这段新增文字';
+    syncManagedSelection(); syncTypography(); syncHistoryControls(); reposition(); textarea.focus(); textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    lastHistoryKey = ''; return true;
+  }
+  function insertTextAt(values) {
+    if (!canInsertion || !checkRoute() || !values || typeof values !== 'object' || Object.keys(values).some(key => !['x', 'y', 'text'].includes(key)) || ![values.x, values.y].every(Number.isFinite)) return false;
+    const text = values.text === undefined ? '' : values.text;
+    if (typeof text !== 'string' || text.includes('\0') || encode(text) > maximumBytes) return false;
+    const info = runtime.insertionInfoAtPoint(values.x, values.y);
+    if (!info.supported) { if (insertionHint) { insertionHint.hidden = false; insertionHint.textContent = '请选择普通内容区域，避开表单、裁切或特殊变换区域'; } return false; }
+    close();
+    const width = Math.min(0.4, Math.max(24 / info.frame.width, 1 - info.x));
+    const x = Math.max(0, Math.min(info.x, 1 - width)), y = Math.max(0, Math.min(info.y, 1));
+    const insertion = { id: uuid(), pagePath: config.pagePath, text, position: { container: JSON.parse(JSON.stringify(info.containerAnchor)), x, y, width, coordinateSpace: 'relative', breakpoint: 'base' } };
+    const saved = checkpointState(); lastHistoryKey = ''; checkpoint('insert:' + insertion.id); manifest.insertions.push(insertion);
+    if (!budgetAllowsChange(saved)) return false;
+    runtime.setDocument(manifest); cancelTextInsertion(); post(); return selectInsertion(insertion.id);
+  }
+  function placeInsertionClick(event) {
+    if (!insertionMode || event.composedPath().includes(host)) return;
+    event.preventDefault(); event.stopImmediatePropagation(); insertTextAt({ x: event.clientX, y: event.clientY });
+  }
+  function removeSelectedInsertion() {
+    if (!canInsertion || !checkRoute() || !selectedInsertion()) return false;
+    if (gesture) finishGesture(true);
+    input(); const id = active.insertionID, saved = checkpointState(); lastHistoryKey = ''; checkpoint('remove-insertion:' + id);
+    manifest.insertions = manifest.insertions.filter(item => item.id !== id);
+    if (!budgetAllowsChange(saved)) return false;
+    runtime.setDocument(manifest); syncManagedSelection(); message.textContent = '已删除新增文字，可撤销恢复'; post(); reposition(); return true;
+  }
+  function selectionState() {
+    if (!active) return null;
+    return active.insertionID ? { kind: 'insertion', insertionID: active.insertionID } : { kind: active.isImage ? 'image' : 'text', anchor: JSON.parse(JSON.stringify(active.anchor)) };
   }
   function positionInfo() {
     if (!canPositioning || !active || !checkRoute()) return { supported: false, reason: '请先选择一段独立文字或图片' };
     if (gesture) return { ...(gesture.pendingInfo || gesture.info), ...(gesture.pending?.values || {}), box: gesture.info.element.getBoundingClientRect() };
+    if (active.insertionID && !selectedInsertion()) return { supported: false, reason: '这段新增文字已撤销，可重做恢复' };
+    if (active.insertionID && matchMedia('(max-width:640px)').matches) return { supported: false, reason: '紧凑布局按正文顺序显示，宽屏可调整位置' };
     const info = runtime.positionInfo(active.node, active.anchor);
     if (info.supported) return info;
     const reasons = { 'unsupported-position': '固定或吸附的内容暂不支持移动', 'source-translate': '此内容已有独立位移，暂不支持移动', 'unsupported-transform': '此区域存在旋转或立体变换，暂不支持移动', 'invalid-container': '找不到可用的内容区域', 'empty-box': '内容区域太小，无法移动', 'unsupported-element': '请选择一段独立文字或图片' };
@@ -166,6 +240,7 @@
       ...(Number.isFinite(info.suggestedWidth) ? { suggestedWidth: info.suggestedWidth } : {}) };
   }
   function positionPatch(document, anchor, breakpoint) {
+    if (active?.insertionID) { const record = document.insertions.find(item => item.id === active.insertionID); return record && record.position.breakpoint === breakpoint ? record : null; }
     return document.patches.find(patch => shared.routePath(patch.pagePath) === shared.routePath(config.pagePath) && patchKey(patch.anchor) === patchKey(anchor) && patch.position?.breakpoint === breakpoint);
   }
   function positionCandidate(values, info, id) {
@@ -176,8 +251,13 @@
     let width = values.width ?? old?.position.width;
     if (width === undefined && Math.abs(values.x - info.x) * info.frame.width >= 2 && Number.isFinite(info.suggestedWidth) && info.suggestedWidth < info.width) width = info.suggestedWidth;
     if (width !== undefined && (!Number.isFinite(width) || width <= 0 || width > 1 || values.x + width > 1 + 1e-9)) return null;
-    if (values.x + (width ?? info.width) > 1 + 1e-9 || values.y + info.height > 1 + 1e-9) return null;
+    if (values.x + (width ?? info.width) > 1 + 1e-9 || (!active?.insertionID && values.y + info.height > 1 + 1e-9)) return null;
     const document = JSON.parse(serialise());
+    if (active?.insertionID) {
+      const insertion = selectedInsertion(document); if (!insertion) return null;
+      insertion.position = { container: JSON.parse(JSON.stringify(info.containerAnchor)), x: values.x, y: values.y, coordinateSpace: 'relative', breakpoint: 'base', ...(width !== undefined ? { width } : {}) };
+      return { document, values: { x: values.x, y: values.y, breakpoint: 'base', ...(width !== undefined ? { width } : {}) }, id: insertion.id };
+    }
     let patch = positionPatch(document, info.anchor, breakpoint);
     if (!patch) patch = document.patches.find(patch => shared.routePath(patch.pagePath) === shared.routePath(config.pagePath) && patchKey(patch.anchor) === patchKey(info.anchor) && !patch.position);
     if (!patch) { patch = { id: id || uuid(), pagePath: config.pagePath, anchor: JSON.parse(JSON.stringify(info.anchor)) }; document.patches.push(patch); }
@@ -208,7 +288,7 @@
     const resized = runtime.positionInfo(active.node, active.anchor);
     if (!resized.supported) return null;
     const x = Math.max(0, Math.min(1 - width, (info.box.left - resized.frame.left) / resized.frame.width));
-    const y = Math.max(0, Math.min(Math.max(0, 1 - resized.height), (info.box.top - resized.frame.top) / resized.frame.height));
+    const y = Math.max(0, Math.min(active?.insertionID ? 1 : Math.max(0, 1 - resized.height), (info.box.top - resized.frame.top) / resized.frame.height));
     const candidate = positionCandidate({ x, y, width, breakpoint: info.breakpoint }, resized, initial.id);
     return candidate ? { candidate, info: resized } : null;
   }
@@ -223,6 +303,7 @@
   }
   function currentSelectionMatches() {
     if (!active?.node.isConnected) return false;
+    if (active.insertionID) return !!selectedInsertion() && runtime.insertionNode(active.insertionID) === active.node;
     if (active.node.parentElement?.closest('[data-agentshelf-field]')) return true;
     const current = (active.isImage ? runtime.discoverImages() : runtime.discoverText()).find(item => item.node === active.node);
     return current && patchKey(current.anchor) === patchKey(active.anchor);
@@ -252,7 +333,7 @@
     const width = Math.min(maximumWidth, Math.max(Math.min(24 / state.frame.width, maximumWidth), initialWidth + (gesture.mode === 'width' ? deltaX : 0)));
     const x = Math.max(0, Math.min(1 - width, state.x + (gesture.mode === 'move' ? deltaX : 0)));
     const height = state.element.getBoundingClientRect().height / state.frame.height;
-    const y = Math.max(0, Math.min(Math.max(0, 1 - height), state.y + (gesture.mode === 'move' ? deltaY : 0)));
+    const y = Math.max(0, Math.min(active?.insertionID ? 1 : Math.max(0, 1 - height), state.y + (gesture.mode === 'move' ? deltaY : 0)));
     const values = { x, y, breakpoint: state.breakpoint, ...(gesture.mode === 'width' || old?.position.width !== undefined || suggestedWidth !== undefined ? { width: Math.min(width, 1 - x) } : {}) };
     let candidate, updatedInfo = { ...state, height };
     if (gesture.mode === 'width') {
@@ -282,7 +363,7 @@
   function elementAnchor() { return active ? { selector: active.anchor.selector, tag: active.anchor.tag } : null; }
   function syncTypography() {
     if (!typography || !active) return;
-    const style = existingPatch(elementAnchor())?.style || {};
+    const style = (active.insertionID ? selectedInsertion()?.style : existingPatch(elementAnchor())?.style) || {};
     for (const control of typography.querySelectorAll('[data-property]')) {
       const key = control.dataset.property;
       control.value = style[key] === undefined ? (key === 'color' ? '#111111' : '') : String(style[key]);
@@ -292,7 +373,8 @@
     if (!checkRoute() || !canTypography || !active || active.isImage) return;
     const property = event.target.dataset.property;
     if (!['font', 'fontSize', 'color', 'alignment', 'weight'].includes(property)) return;
-    const anchor = elementAnchor(), previous = existingPatch(anchor);
+    const anchor = elementAnchor(), previous = active.insertionID ? selectedInsertion() : existingPatch(anchor);
+    if (active.insertionID && !previous) return;
     const style = { ...(previous?.style || {}) }, value = event.target.value;
     if (!value) delete style[property];
     else if (property === 'fontSize' || property === 'weight') {
@@ -305,7 +387,12 @@
       if (property === 'color' && !/^#[\da-f]{6}([\da-f]{2})?$/i.test(value)) return;
       style[property] = value;
     }
-    const saved = checkpointState(); checkpoint('style:' + patchKey(anchor));
+    const saved = checkpointState(); checkpoint(active.insertionID ? 'insertion-style:' + active.insertionID : 'style:' + patchKey(anchor));
+    if (active.insertionID) {
+      if (Object.keys(style).length) previous.style = style; else delete previous.style;
+      if (!budgetAllowsChange(saved)) { syncTypography(); return; }
+      runtime.setDocument(manifest); message.textContent = '新增文字样式已保留在草稿'; post(); reposition(); return;
+    }
     let patch = previous;
     if (!patch && Object.keys(style).length) { patch = { id: uuid(), pagePath: config.pagePath, anchor }; manifest.patches.push(patch); }
     if (patch) {
@@ -322,13 +409,14 @@
     const textEnabled = canText && node.nodeType === Node.TEXT_NODE && !styleOnly && !legacy;
     if (isImage ? (!canImages && !canPositioning) : (!textEnabled && !canTypography && !canPositioning)) return false;
     close();
+    textarea.disabled = false; for (const control of typography.querySelectorAll('input,select')) control.disabled = false;
     const patch = existingPatch(anchor);
     active = { anchor: JSON.parse(JSON.stringify(patch?.anchor || anchor)), node, textEnabled, isImage, token: uuid() };
     panel.querySelector('.head span').textContent = isImage ? '替换图片' : (canTypography ? '编辑文字与样式' : '编辑文字');
     textarea.hidden = !textEnabled; typography.hidden = !canTypography || isImage; imageTools.hidden = !isImage || !canImages;
-    textarea.value = currentValue(); message.textContent = isImage ? '支持 PNG、JPEG、WebP；图片框和替代文字保持原样' : (textEnabled ? '修改自动保留；字体和样式作用于此文字所在元素' : '字体和样式作用于此文字所在元素'); panel.hidden = false; syncTypography(); reposition();
+    textarea.value = currentValue(); message.textContent = isImage ? '支持 PNG、JPEG、WebP；保留替代文字，宽度可在下方调整' : (textEnabled ? '修改自动保留；字体和样式作用于此文字所在元素' : '字体和样式作用于此文字所在元素'); panel.hidden = false; syncTypography(); reposition();
     if (textEnabled) { textarea.focus(); textarea.setSelectionRange(textarea.value.length, textarea.value.length); }
-    lastHistoryKey = ''; syncHistoryControls(); return true;
+    lastHistoryKey = ''; syncHistoryControls(); syncManagedSelection(); return true;
   }
   function textAtEvent(event) {
     const range = document.caretRangeFromPoint?.(event.clientX, event.clientY);
@@ -338,6 +426,8 @@
   }
   function handleDoubleClick(event) {
     if (host?.contains(event.target)) return;
+    const insertion = event.target instanceof Element ? event.target.closest('[data-agentshelf-insertion]') : null;
+    if (insertion && selectInsertion(insertion.dataset.agentshelfInsertion)) { event.preventDefault(); event.stopPropagation(); return; }
     if (event.target instanceof Element && event.target.closest('[data-agentshelf-field]')) return;
     const target = textAtEvent(event);
     if (target && open(target.anchor, target.node)) { event.preventDefault(); event.stopPropagation(); }
@@ -421,17 +511,18 @@
     if (gesture) return cancelGesture();
     if (!checkRoute() || !editing || !history.length) return false;
     future.push(serialise()); manifest = retainRegisteredAssets(JSON.parse(history.pop())); lastHistoryKey = ''; runtime.setDocument(manifest);
-    if (active) { textarea.value = currentValue(); syncTypography(); } message.textContent = '已撤销上一步修改'; post(); reposition(); return true;
+    if (active) { syncManagedSelection(); textarea.value = currentValue(); syncTypography(); } message.textContent = '已撤销上一步修改'; post(); reposition(); return true;
   }
   function redo() {
     if (gesture) return cancelGesture();
     if (!checkRoute() || !editing || !future.length) return false;
     history.push(serialise()); manifest = retainRegisteredAssets(JSON.parse(future.pop())); lastHistoryKey = ''; runtime.setDocument(manifest);
-    if (active) { textarea.value = currentValue(); syncTypography(); } message.textContent = '已重做上一步修改'; post(); reposition(); return true;
+    if (active) { syncManagedSelection(); textarea.value = currentValue(); syncTypography(); } message.textContent = '已重做上一步修改'; post(); reposition(); return true;
   }
   function historyKeydown(event) {
     if (!editing || destroyed || event.isComposing) return;
     const inside = host && event.composedPath().includes(host);
+    if (event.key === 'Escape' && insertionMode) { cancelTextInsertion(); event.preventDefault(); event.stopImmediatePropagation(); return; }
     if (event.key === 'Escape' && gesture) { cancelGesture(); event.preventDefault(); event.stopImmediatePropagation(); return; }
     if (event.key === 'Escape' && inside && active) { close(); event.preventDefault(); event.stopImmediatePropagation(); return; }
     if (!(event.metaKey || event.ctrlKey) || event.altKey || (event.key || '').toLowerCase() !== 'z') return;
@@ -460,6 +551,12 @@
     imageTools.innerHTML = '<button type="button">替换图片…</button><input type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" hidden>';
     imageInput = imageTools.querySelector('input'); imageTools.querySelector('button').addEventListener('click', () => imageInput.click()); imageInput.addEventListener('change', readImage);
     panel.insertBefore(imageTools, typography);
+    removeInsertionButton = document.createElement('button'); removeInsertionButton.type = 'button'; removeInsertionButton.dataset.removeInsertion = 'true'; removeInsertionButton.textContent = '删除新增文字'; removeInsertionButton.hidden = true;
+    removeInsertionButton.addEventListener('click', removeSelectedInsertion); panel.insertBefore(removeInsertionButton, message);
+    const globalTools = document.createElement('div'); globalTools.className = 'global-tools'; globalTools.hidden = !canInsertion;
+    globalTools.innerHTML = '<button type="button" data-insert-mode aria-pressed="false">插入文字</button><span class="insertion-hint" hidden></span>';
+    insertionButton = globalTools.querySelector('[data-insert-mode]'); insertionHint = globalTools.querySelector('.insertion-hint');
+    insertionButton.addEventListener('click', () => { if (insertionMode) cancelTextInsertion(); else beginTextInsertion(); }); shadow.append(globalTools);
     positionTools = document.createElement('div'); positionTools.className = 'position-tools'; positionTools.hidden = !canPositioning;
     positionTools.innerHTML = '<div class="position-row"><button type="button" data-position-toggle>移动/调整宽度</button><label>宽度（%）<input type="number" min="1" max="100" step="1" data-position-width aria-label="块宽度百分比"></label></div><p class="position-hint"></p>';
     positionToggle = positionTools.querySelector('[data-position-toggle]'); positionWidth = positionTools.querySelector('[data-position-width]'); positionHint = positionTools.querySelector('.position-hint');
@@ -475,11 +572,13 @@
     shadow.append(moveHandle, widthHandle);
     shadow.querySelector('style').textContent += '.position-tools{margin-top:10px;border-top:1px solid #cbd5dd;padding-top:10px}.position-row{display:flex;align-items:center;gap:8px}.position-row label{display:flex;align-items:center;gap:4px}.position-row input{width:60px}.position-hint{margin:6px 0 0;line-height:1.4;color:#111}.move-handle{position:fixed;pointer-events:auto;cursor:move;touch-action:none;background:#e9f8ff;border-color:#087ea4;padding:3px 6px}.width-handle{position:fixed;width:14px;height:24px;padding:0;pointer-events:auto;cursor:ew-resize;touch-action:none;background:#087ea4;border-color:white;border-radius:3px}';
     shadow.querySelector('.head span').textContent = canTypography ? '编辑文字与样式' : '编辑文字';
+    shadow.querySelector('style').textContent += '.global-tools{position:fixed;left:12px;top:12px;display:flex;align-items:center;gap:8px;max-width:calc(100vw - 24px);padding:6px;background:white;border:1px solid #b7c1c8;border-radius:8px;pointer-events:auto;box-shadow:0 3px 14px #0002}.insertion-hint{color:#111;font-size:12px;line-height:1.4}[data-remove-insertion]{margin-top:10px;color:#a51d25;border-color:#bc6065}textarea::placeholder{color:#111;opacity:1}';
     typography.addEventListener('input', styleInput);
     textarea.addEventListener('input', input);
     shadow.addEventListener('keydown', event => event.stopPropagation());
     document.documentElement.append(host);
     document.addEventListener('dblclick', handleDoubleClick, true);
+    document.addEventListener('click', placeInsertionClick, true);
     document.addEventListener('click', selectLegacyStyle, true);
     document.addEventListener('click', selectLinkText, true);
     document.addEventListener('click', selectImage, true);
@@ -497,7 +596,7 @@
       const candidate = runtime.discoverText().find(item => patchKey(item.anchor) === patchKey(anchor)) || (canImages || canPositioning ? runtime.discoverImages().find(item => patchKey(item.anchor) === patchKey(anchor)) : null);
       return candidate ? open(candidate.anchor, candidate.node) : false;
     },
-    undo, redo, requestImage, receiveAsset, receiveAssetFailure, positionState, positionSelection,
+    undo, redo, requestImage, receiveAsset, receiveAssetFailure, positionState, positionSelection, beginTextInsertion, insertTextAt, selectInsertion, selectionState, removeSelectedInsertion,
     setTypography(value) {
       if (!canTypography || !active || active.isImage || !value || typeof value !== 'object') return false;
       for (const property of ['font', 'fontSize', 'color', 'alignment', 'weight']) {
@@ -505,16 +604,16 @@
       }
       syncTypography(); return true;
     },
-    capabilities() { return { text: canText, typography: canTypography, images: canImages, positioning: canPositioning }; },
+    capabilities() { return { text: canText, typography: canTypography, images: canImages, positioning: canPositioning, insertion: canInsertion }; },
     status() { return runtime.status(); },
     // Native uses this after accepting/undoing an independently validated model.
     replaceDocument(value) { close(); for (const asset of value.assets) assetRegistry.set(asset.id, asset); manifest = retainRegisteredAssets(JSON.parse(JSON.stringify(value))); history.length = 0; future.length = 0; lastHistoryKey = ''; lastPosted = serialise(); baseline = serialise(); runtime.setDocument(manifest); syncHistoryControls(); },
     destroy() {
-      close(); destroyed = true; syncHistoryControls(); runtime.destroy(); host?.remove();
+      close(); cancelTextInsertion(); destroyed = true; syncHistoryControls(); runtime.destroy(); host?.remove();
       clearInterval(routeTimer); window.removeEventListener('hashchange', checkRoute); window.removeEventListener('popstate', checkRoute);
       clearTimeout(layoutTimer); layoutTimer = null;
       pendingAssets.clear();
-      document.removeEventListener('dblclick', handleDoubleClick, true); document.removeEventListener('click', selectLegacyStyle, true); document.removeEventListener('click', selectLinkText, true); document.removeEventListener('click', selectImage, true); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', historyKeydown, true);
+      document.removeEventListener('dblclick', handleDoubleClick, true); document.removeEventListener('click', placeInsertionClick, true); document.removeEventListener('click', selectLegacyStyle, true); document.removeEventListener('click', selectLinkText, true); document.removeEventListener('click', selectImage, true); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', historyKeydown, true);
       document.removeEventListener('pointermove', previewGesture, true); document.removeEventListener('pointerup', endPointerGesture, true); document.removeEventListener('pointercancel', cancelPointerGesture, true);
       window.removeEventListener('scroll', scrollOrResize, true); window.removeEventListener('resize', scrollOrResize);
     }

@@ -54,6 +54,10 @@ final class UniversalWebsiteSourceTests: XCTestCase {
         if method != 'GET':
             if method != 'POST' or endpoint != 'graphql':
                 print('HTTP 403 unexpected mutation',file=sys.stderr);sys.exit(1)
+            if config.get('postBarrier'):
+                started=root/'mutation-started.json'
+                started.with_suffix('.tmp').write_text(json.dumps(record));started.with_suffix('.tmp').replace(started)
+                while not (root/'release-mutation').exists():time.sleep(0.01)
             if config.get('postSleep'):time.sleep(config['postSleep'])
             if config.get('semanticError'):
                 print(json.dumps({'errors':[config['semanticError']]}));print('gh: mutation failed',file=sys.stderr);sys.exit(1)
@@ -87,6 +91,7 @@ final class UniversalWebsiteSourceTests: XCTestCase {
 
     private func requests(_ fixture: Fixture) throws -> [[String: Any]] {
         try FileManager.default.contentsOfDirectory(at: fixture.directory.appendingPathComponent("requests"), includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }.map {
                 try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: $0)) as? [String: Any])
             }
@@ -187,18 +192,38 @@ final class UniversalWebsiteSourceTests: XCTestCase {
 
     func testCancellationDuringMutationIsUnconfirmedAndNeverRetried() async throws {
         let fixture = try fixture(), source = fixture.source(), snapshot = try await source.load(), content = try styled(snapshot.content)
-        try configure(fixture, ["postSleep": 10])
+        let started = fixture.directory.appendingPathComponent("mutation-started.json")
+        let release = fixture.directory.appendingPathComponent("release-mutation")
+        try configure(fixture, ["postBarrier": true])
         let saving = Task { try await source.save(content: content, expectedRevision: snapshot.revision, baseline: .init(snapshot: snapshot), message: "feat: style heading") }
-        var began = false
-        for _ in 0..<200 {
-            if try requests(fixture).contains(where: { $0["method"] as? String == "POST" }) { began = true; break }
+        defer {
+            saving.cancel()
+            try? Data().write(to: release)
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while !FileManager.default.fileExists(atPath: started.path), Date() < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertTrue(began)
+        guard FileManager.default.fileExists(atPath: started.path) else {
+            saving.cancel()
+            _ = try? await saving.value
+            XCTFail("The GraphQL mutation did not reach its durable startup barrier within five seconds")
+            return
+        }
+        // The fake has read the private input and atomically published a copy
+        // before signalling startup. Observe that copy, never an in-flight .tmp
+        // log or the source-owned input file after cancellation removes it.
+        let observed = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: started)) as? [String: Any])
+        XCTAssertEqual(observed["method"] as? String, "POST")
+        XCTAssertEqual(observed["endpoint"] as? String, "graphql")
+        let inputPath = try XCTUnwrap(observed["inputPath"] as? String)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inputPath))
+        XCTAssertEqual(try requests(fixture).filter { $0["method"] as? String == "POST" }.count, 1)
         saving.cancel()
         do { _ = try await saving.value; XCTFail("Expected unconfirmed cancellation") }
         catch { XCTAssertEqual(error as? WebsiteSourceError, .unconfirmedSave) }
         XCTAssertEqual(try requests(fixture).filter { $0["method"] as? String == "POST" }.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inputPath), "The source must clean its private request once the cancelled mutation returns")
     }
 
     func testOversizedSingleCommitIsRejectedBeforeAnyMutation() async throws {

@@ -51,6 +51,8 @@
     return Array.from(range.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
   }
   function selectorFor(element) {
+    const insertionID = element.getAttribute('data-agentshelf-insertion');
+    if (insertionID && /^[\da-f-]{36}$/i.test(insertionID)) return '[data-agentshelf-insertion="' + insertionID + '"]';
     const pieces = [];
     for (let current = element; current && current !== document.documentElement; current = current.parentElement) {
       if (current.id) {
@@ -109,6 +111,9 @@
     const assetBaseURL = new URL(options.assetBaseURL || '.', location.href);
     const assetPreviews = new Map();
     const imageBoxes = new WeakMap();
+    const insertionNodes = new Map();
+    const inactiveInsertionNodes = new Map();
+    let renderedInsertions = new Map();
     let effects = [], targets = [], documentChanged = true, destroyed = false, applying = false, scheduled = false, lastStatus = '', conflicts = [];
     let positionLayoutChanged = false;
     const observer = new MutationObserver(() => schedule());
@@ -160,7 +165,10 @@
       for (const effect of effects.reverse()) {
         if (effect.kind === 'text') { if (effect.node.nodeValue === effect.value) effect.node.nodeValue = effect.original; }
         else if (effect.kind === 'style') {
-          restoreStyle(effect);
+          // Managed nodes retain their layout state between applies. Returning
+          // an absolute insertion to flow even briefly would contaminate the
+          // container geometry used to place its next edit.
+          if (!effect.node.hasAttribute('data-agentshelf-insertion')) restoreStyle(effect);
         } else if (effect.kind === 'attribute') {
           if (effect.node.getAttribute(effect.name) === effect.value) {
             if (effect.original === null) effect.node.removeAttribute(effect.name); else effect.node.setAttribute(effect.name, effect.original);
@@ -176,7 +184,7 @@
             if (attribute.original === null) node.removeAttribute(attribute.name);
             else node.setAttribute(attribute.name, attribute.original);
           }
-        } else if (effect.kind === 'insert') effect.node.remove();
+        }
       }
       effects = [];
     }
@@ -217,7 +225,7 @@
       setStyle(node, property, value, 'important'); effects[effects.length - 1].positionEffect = true;
     }
     function withSourcePositionStyles(read) {
-      const owned = effects.filter(effect => effect.kind === 'style' && effect.positionEffect && ownsStyle(effect));
+      const owned = effects.filter(effect => effect.kind === 'style' && (effect.positionEffect || effect.insertionContainerEffect) && ownsStyle(effect));
       if (!owned.length) return read();
       if (!applying) {
         if (observer.takeRecords().length) { documentChanged = true; schedule(); }
@@ -289,10 +297,140 @@
       const width = Math.ceil((ink / scales.x) + padding + 2) * scales.x;
       return width > 0 && width < box.width - 1 && width <= frame.width ? width / frame.width : undefined;
     }
+    function insertionContainerInfo(container) {
+      const tags = ['body', 'main', 'section', 'article', 'aside', 'header', 'footer', 'nav', 'div', 'li', 'figure', 'figcaption', 'td', 'th', 'dd', 'dt'];
+      if (!(container instanceof HTMLElement) || !container.isConnected || !allowedElement(container) ||
+          !tags.includes(container.localName) || container.closest('[data-agentshelf-insertion],a,button,[role="button"]')) return { supported: false, reason: 'unsafe-container' };
+      const source = withSourcePositionStyles(() => {
+        const scales = sourceScales(container), style = getComputedStyle(container);
+        if (scales.reason) return { reason: scales.reason };
+        if (style.display === 'none' || style.display === 'contents') return { reason: 'unsafe-container' };
+        for (let parent = container; parent; parent = parent.parentElement) {
+          const clipping = getComputedStyle(parent);
+          if ([clipping.overflowX, clipping.overflowY].some(value => value === 'hidden' || value === 'clip')) return { reason: 'insertion-clipped' };
+          if (parent.scrollLeft || (parent !== document.body && parent !== document.documentElement && parent.scrollTop)) return { reason: 'scrolled-container' };
+        }
+        const descendants = Array.from(container.querySelectorAll('*')).filter(node => !node.closest('[data-agentshelf-insertion],[data-agentshelf-editor-ui]'));
+        if (style.position === 'static') {
+          if (['left', 'top', 'right', 'bottom'].some(property => !['auto', '0px'].includes(style[property]))) return { reason: 'unsafe-container' };
+          if (descendants.some(node => getComputedStyle(node).position === 'absolute' &&
+              (!container.contains(node.offsetParent) || node.offsetParent === container))) return { reason: 'unsafe-container' };
+        }
+        const grow = container === document.body && ['block', 'flow-root'].includes(style.display) &&
+          !descendants.some(node => ['absolute', 'fixed'].includes(getComputedStyle(node).position));
+        return { scales, grow };
+      });
+      if (source.reason) return { supported: false, reason: source.reason };
+      const rect = container.getBoundingClientRect(), scales = source.scales;
+      const frame = { left: rect.left + container.clientLeft * scales.x, top: rect.top + container.clientTop * scales.y,
+        width: container.clientWidth * scales.x, height: container.clientHeight * scales.y };
+      if (source.grow) {
+        const bottom = (parseFloat(getComputedStyle(container).marginBottom) || 0) * scales.y;
+        frame.height = Math.max(frame.height, (document.documentElement.clientHeight || innerHeight) - (frame.top + scrollY) - bottom);
+      }
+      if (![...Object.values(frame)].every(Number.isFinite) || frame.width <= 0 || frame.height <= 0) return { supported: false, reason: 'empty-box' };
+      const result = { supported: true, container, containerAnchor: anchorFor(container), frame, breakpoint: currentBreakpoint() };
+      Object.defineProperty(result, '_source', { value: source });
+      return result;
+    }
+    function insertionInfoAtPoint(x, y) {
+      if (![x, y].every(Number.isFinite) || x < 0 || y < 0 || x > innerWidth || y > innerHeight) return { supported: false, reason: 'outside-viewport' };
+      const candidates = [], seen = new Set();
+      for (const hit of document.elementsFromPoint(x, y)) {
+        if (hit.closest('[data-agentshelf-editor-ui]')) continue;
+        let element = hit.closest('[data-agentshelf-insertion]')?.parentElement || hit;
+        for (; element; element = element.parentElement) if (!seen.has(element)) { seen.add(element); candidates.push(element); }
+      }
+      if (document.body && !seen.has(document.body)) candidates.push(document.body);
+      let reason = 'unsafe-container';
+      for (const container of candidates) {
+        const info = insertionContainerInfo(container);
+        if (!info.supported) { reason = info.reason; continue; }
+        if (x < info.frame.left - 1 || x > info.frame.left + info.frame.width + 1 || y < info.frame.top - 1 || y > info.frame.top + info.frame.height + 1) {
+          reason = 'outside-container'; continue;
+        }
+        return { ...info, x: Math.max(0, Math.min(1, (x - info.frame.left) / info.frame.width)),
+          y: Math.max(0, Math.min(1, (y - info.frame.top) / info.frame.height)) };
+      }
+      return { supported: false, reason };
+    }
+    function insertionNode(id) { return insertionNodes.get(id) || null; }
+    function removeInactiveInsertions(ids) {
+      for (const [id, node] of insertionNodes) {
+        if (ids.has(id)) { inactiveInsertionNodes.delete(id); continue; }
+        const connected = node.isConnected;
+        node.remove();
+        if (connected || !inactiveInsertionNodes.has(id)) {
+          inactiveInsertionNodes.delete(id); inactiveInsertionNodes.set(id, node);
+        }
+      }
+      // Preserve recent undo references without letting repeated create/delete
+      // sessions retain an unbounded detached DOM beyond the manifest limit.
+      while (inactiveInsertionNodes.size > 100) {
+        const id = inactiveInsertionNodes.keys().next().value;
+        inactiveInsertionNodes.delete(id); insertionNodes.delete(id);
+      }
+    }
+    function setInsertionContainerStyle(container, property, value) {
+      const existing = effects.find(effect => effect.kind === 'style' && effect.insertionContainerEffect && effect.node === container && effect.property === property);
+      if (existing && ownsStyle(existing) && existing.value === value) return;
+      setStyle(container, property, value, 'important'); effects[effects.length - 1].insertionContainerEffect = true;
+    }
+    function renderInsertion(insertion, container) {
+      const positioned = currentBreakpoint() === 'base' && insertion.position.breakpoint === 'base';
+      let node = insertionNodes.get(insertion.id);
+      if (!node) {
+        node = document.createElement('agentshelf-text'); node.dataset.agentshelfInsertion = insertion.id;
+        insertionNodes.set(insertion.id, node);
+      }
+      if (positioned) node.style.setProperty('position', 'absolute', 'important');
+      const info = insertionContainerInfo(container);
+      if (!info.supported) { node.remove(); return { reason: info.reason }; }
+      // A site renderer can replace the containing subtree. Reattach the same
+      // owned node, retaining native/bridge focus references across the rerender.
+      for (const copy of document.querySelectorAll('[data-agentshelf-insertion="' + insertion.id + '"]')) if (copy !== node) copy.remove();
+      if (node.parentElement !== container) container.append(node);
+      if (node.childNodes.length === 1 && node.firstChild.nodeType === Node.TEXT_NODE) {
+        if (node.firstChild.nodeValue !== insertion.text) node.firstChild.nodeValue = insertion.text;
+      } else node.replaceChildren(document.createTextNode(insertion.text));
+      setStyle(node, 'display', 'block'); setStyle(node, 'white-space', 'pre-wrap'); setStyle(node, 'overflow-wrap', 'anywhere');
+      setStyle(node, 'min-height', '1em'); setStyle(node, 'margin', '0px');
+      for (const [field, property] of Object.entries({ font: 'font-family', fontSize: 'font-size', color: 'color', alignment: 'text-align', weight: 'font-weight' })) {
+        if (insertion.style?.[field] === undefined) node.style.removeProperty(property);
+      }
+      applyStyle(node, insertion.style);
+      if (positioned) {
+        if (getComputedStyle(container).position === 'static') setInsertionContainerStyle(container, 'position', 'relative');
+        // The viewport floor makes an otherwise empty body placeable. Longer
+        // text deliberately overflows visibly instead of repeatedly growing the
+        // frame and moving its own saved percentage origin farther down.
+        if (info._source.grow && info.frame.height > container.clientHeight * info._source.scales.y) {
+          const style = getComputedStyle(container), padding = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+          const border = (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0);
+          const height = info.frame.height / info._source.scales.y + (style.boxSizing === 'border-box' ? border : -padding);
+          setInsertionContainerStyle(container, 'min-height', Math.max(0, height) + 'px');
+        }
+        setStyle(node, 'position', 'absolute', 'important');
+        setStyle(node, 'left', insertion.position.x * container.clientWidth + 'px', 'important');
+        setStyle(node, 'top', insertion.position.y * container.clientHeight + 'px', 'important');
+        const width = insertion.position.width ?? Math.min(1 - insertion.position.x, 320 / Math.max(1, container.clientWidth));
+        setStyle(node, 'box-sizing', 'border-box'); setStyle(node, 'min-width', '0px'); setStyle(node, 'max-width', 'none');
+        setStyle(node, 'width', Math.max(1, width * container.clientWidth) + 'px', 'important');
+      } else {
+        for (const property of ['left', 'top', 'width', 'min-width', 'box-sizing']) node.style.removeProperty(property);
+        setStyle(node, 'position', 'static', 'important'); setStyle(node, 'max-width', '100%');
+      }
+      renderedInsertions.set(insertion.id, { node, container, text: insertion.text });
+      return { node, positioned };
+    }
     function positionGeometry(node, preferredAnchor, requestedContainer) {
       const element = movementElement(node);
       if (!element || !element.isConnected || !visible(element)) return { supported: false, reason: 'unsupported-element' };
-      const container = requestedContainer || positionContainer(element);
+      const insertionID = element.getAttribute('data-agentshelf-insertion');
+      const insertion = insertionID ? manifest.insertions.find(value => value.id === insertionID && routePath(value.pagePath) === pagePath) : null;
+      const insertionTarget = insertion ? resolve(insertion.position.container) : null;
+      if (insertionTarget?.reason) return { supported: false, reason: insertionTarget.reason, element };
+      const container = requestedContainer || insertionTarget?.element || positionContainer(element);
       if (!(container instanceof Element) || container === element || !container.contains(element)) return { supported: false, reason: 'invalid-container', element };
       const metrics = withSourcePositionStyles(() => ({ element: sourceScales(element), container: sourceScales(container) }));
       if (metrics.element.reason || metrics.container.reason) return { supported: false, reason: metrics.element.reason || metrics.container.reason, element, container };
@@ -305,12 +443,13 @@
       const image = effects.find(effect => effect.kind === 'image' && effect.node === element && ownsImage(effect));
       const text = effects.find(effect => effect.kind === 'text' && effect.node === node && effect.value === node.nodeValue);
       const preferredText = preferredAnchor?.textNodeIndex !== undefined ? preferredAnchor : null;
-      const anchor = image ? clone(image.anchor) :
+      const anchor = insertion ? anchorFor(element) : image ? clone(image.anchor) :
         (node.nodeType === Node.TEXT_NODE && node.parentElement === element && !legacy ? clone(text?.anchor || preferredText || anchorFor(node)) : anchorFor(element));
       const result = { supported: true, element, anchor, container, containerAnchor: anchorFor(container), box, frame,
         x: (box.left - frame.left) / frame.width, y: (box.top - frame.top) / frame.height,
         width: box.width / frame.width, height: box.height / frame.height, breakpoint: currentBreakpoint() };
       result.suggestedWidth = suggestedTextWidth(element, frame, box, metrics.element);
+      if (insertion) result.insertionID = insertion.id;
       Object.defineProperty(result, '_metrics', { value: metrics.element });
       return result;
     }
@@ -352,18 +491,21 @@
         if (effect.kind === 'attribute') return effect.node.getAttribute(effect.name) === effect.value;
         if (effect.kind === 'image') return ownsImage(effect);
         return true;
-      }) && targets.every(target => {
+      }) && Array.from(renderedInsertions.values()).every(value => value.node.isConnected && value.node.parentElement === value.container && value.node.textContent === value.text) && targets.every(target => {
         let nodes; try { nodes = document.querySelectorAll(target.anchor.selector); } catch (_) { return false; }
         return nodes.length === 1 && nodes[0] === target.element && target.element.innerHTML === target.html;
       })) return conflicts;
       applying = true; observer.disconnect(); restore(); conflicts = [];
       const activePositionContainers = new Set();
+      renderedInsertions = new Map();
       documentChanged = false; targets = [];
       try {
-        if (!locationMatches) { conflicts.push({ id: '', reason: 'route-changed' }); return conflicts; }
+        if (!locationMatches) { removeInactiveInsertions(new Set()); conflicts.push({ id: '', reason: 'route-changed' }); return conflicts; }
         if (!manifest || manifest.formatVersion !== 1 || manifest.runtimeVersion !== 1 || !Array.isArray(manifest.patches) || !Array.isArray(manifest.insertions) || !Array.isArray(manifest.assets)) {
-          conflicts.push({ id: '', reason: 'unsupported' }); return conflicts;
+          removeInactiveInsertions(new Set()); conflicts.push({ id: '', reason: 'unsupported' }); return conflicts;
         }
+        const pageInsertions = manifest.insertions.filter(item => routePath(item.pagePath) === pagePath);
+        removeInactiveInsertions(new Set(pageInsertions.map(item => item.id)));
         // Resolve against the unmodified DOM before changing any adjacent text.
         const pending = manifest.patches.filter(patch => routePath(patch.pagePath) === pagePath &&
           (patch.text !== undefined || patch.style || patch.imageAsset !== undefined || activePosition(patch.position)))
@@ -371,6 +513,7 @@
         const positions = new Map(), ambiguousPositions = new Set();
         for (const { patch, target, container } of pending) {
           if (target.reason) { conflicts.push({ id: patch.id, reason: target.reason }); continue; }
+          if (target.element.closest('[data-agentshelf-insertion]')) { conflicts.push({ id: patch.id, reason: 'unsupported' }); continue; }
           if (patch.text !== undefined) {
             if (target.node.nodeType !== Node.TEXT_NODE || typeof patch.text !== 'string') { conflicts.push({ id: patch.id, reason: 'unsupported' }); continue; }
             const original = target.node.nodeValue; target.node.nodeValue = patch.text;
@@ -415,16 +558,17 @@
           positionRequests.push({ id: value.patch.id, node: value.target.node, position: value.patch.position,
             container: value.container.element, anchor: value.patch.anchor });
         }
-        for (const insertion of manifest.insertions.filter(item => routePath(item.pagePath) === pagePath)) {
+        const positionedInsertions = [];
+        for (const insertion of pageInsertions) {
           if (typeof insertion.text !== 'string' || !insertion.position) { conflicts.push({ id: insertion.id, reason: 'unsupported' }); continue; }
           const target = resolve(insertion.position.container);
-          if (target.reason) { conflicts.push({ id: insertion.id, reason: target.reason }); continue; }
-          const node = document.createElement('div'); node.dataset.agentshelfInsertion = insertion.id; node.textContent = insertion.text;
-          target.element.append(node); effects.push({ kind: 'insert', node });
-          setStyle(node, 'white-space', 'pre-wrap'); applyStyle(node, insertion.style);
-          // An insertion without a position for this breakpoint still appears
-          // in ordinary flow instead of disappearing on compact screens.
-          if (activePosition(insertion.position)) positionRequests.push({ id: insertion.id, node, position: insertion.position, container: target.element });
+          if (target.reason) { insertionNodes.get(insertion.id)?.remove(); conflicts.push({ id: insertion.id, reason: target.reason }); continue; }
+          const result = renderInsertion(insertion, target.element);
+          if (result.reason) { conflicts.push({ id: insertion.id, reason: result.reason }); continue; }
+          if (result.positioned) {
+            activePositionContainers.add(target.element);
+            positionedInsertions.push({ insertion, container: target.element });
+          }
         }
         // Width changes may reflow text and increase a shared container's
         // height. Finish all normal-flow widths before deriving translations
@@ -434,6 +578,10 @@
         for (const request of positionRequests) {
           request.failure = applyPosition(request.node, request.position, request.container, request.anchor, 'width');
           if (request.failure) conflicts.push({ id: request.id, reason: request.failure });
+        }
+        for (const value of positionedInsertions) {
+          const result = renderInsertion(value.insertion, value.container);
+          if (result.reason) conflicts.push({ id: value.insertion.id, reason: result.reason });
         }
         for (const request of positionRequests) {
           if (request.failure) continue;
@@ -469,7 +617,7 @@
     function discoverText() {
       const result = [], walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        if (!node.nodeValue.trim() || !visible(node)) continue;
+        if (!node.nodeValue.trim() || !visible(node) || node.parentElement.closest('[data-agentshelf-insertion]')) continue;
         const range = document.createRange(); range.selectNodeContents(node); const rect = range.getBoundingClientRect();
         // Return the source identity for our own still-applied value. A dynamic
         // renderer that reuses this Text node for another value gets a new exact
@@ -484,7 +632,7 @@
     window.addEventListener('hashchange', routeChanged); window.addEventListener('popstate', routeChanged);
     apply();
     return Object.freeze({
-      apply, resolve, keyFor, positionInfo,
+      apply, resolve, keyFor, positionInfo, insertionInfoAtPoint, insertionNode,
       setDocument(value) { manifest = clone(value); documentChanged = true; return apply(); },
       setAssetPreview(id, dataURL) {
         if (!/^[\da-f]{64}$/.test(id) || typeof dataURL !== 'string' || dataURL.length > 7 * 1024 * 1024 || !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(dataURL)) return false;
@@ -499,7 +647,7 @@
         });
       },
       status() { return clone(conflicts); },
-      destroy() { if (destroyed) return; destroyed = true; observer.disconnect(); positionResizeObserver?.disconnect(); positionContainers.clear(); window.removeEventListener('resize', resize); window.removeEventListener('hashchange', routeChanged); window.removeEventListener('popstate', routeChanged); restore(); }
+      destroy() { if (destroyed) return; destroyed = true; observer.disconnect(); positionResizeObserver?.disconnect(); positionContainers.clear(); window.removeEventListener('resize', resize); window.removeEventListener('hashchange', routeChanged); window.removeEventListener('popstate', routeChanged); restore(); removeInactiveInsertions(new Set()); insertionNodes.clear(); inactiveInsertionNodes.clear(); renderedInsertions.clear(); }
     });
   }
   const api = Object.freeze({ version: 1, create, resolve, keyFor, routePath, pageForLocation });

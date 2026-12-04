@@ -94,8 +94,8 @@ final class UniversalWebsitePositionLifecycleTests: XCTestCase {
     }
 
     private func evaluate(_ javascript: String, mounted: Mounted, arguments: [String: Any] = [:],
-                          world: WKContentWorld = .defaultClient) async throws -> Any? {
-        try await webView(mounted).callAsyncJavaScript(javascript, arguments: arguments, in: nil, contentWorld: world)
+                          world: WKContentWorld? = nil) async throws -> Any? {
+        try await webView(mounted).callAsyncJavaScript(javascript, arguments: arguments, in: nil, contentWorld: world ?? .defaultClient)
     }
 
     private func waitFor(_ condition: () async throws -> Bool, timeout: TimeInterval = 8,

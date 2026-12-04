@@ -5,7 +5,7 @@ public enum WebsiteEditorCapabilities {
     public static let typography = true
     public static let images = true
     public static let positioning = true
-    public static let insertion = false
+    public static let insertion = true
 }
 
 extension WebsitePreviewBuilder {

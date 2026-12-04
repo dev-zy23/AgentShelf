@@ -5,20 +5,21 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">Edit your website in place. Hand the draft to your agent.</p>
-<p align="center"><strong>0.1.9 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.1.10 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 
 AgentShelf is a native Mac editor for website copy. Connect a GitHub repository and branch, or open a local website folder, edit text on the page, and save a local draft. Review and write the changes back yourself, or hand them to an agent for committing and publishing. A menu bar entry and a Q&A archive are also included. The current interface is in Simplified Chinese.
 
-**0.1.9 revision**: selected text blocks have separate move and width handles. Positions are stored relative to their container, with undo, drafts and production publication.
+**0.1.10 revision**: insert text boxes by clicking on a page, enter multiline copy, and adjust typography, position and width. Inserted text supports deletion, undo, drafts and production publication.
 
 ## Features
 
 - **Edit on the page**: double-click visible website text, or click mapped fields in compatible templates, while preserving the original page structure; switch between editing and preview modes.
 - **Two sources**: select a GitHub account, accessible repository and branch, or open a local project root or `public` folder.
 - **Typography**: select system, sans-serif, serif or monospace fonts; adjust 8–200px size, color, weight and alignment for the selected text's element, with undo / redo.
-- **Replace images**: click a normal page image to select a file. Private originals are deduplicated by digest; drafts hold references. Static PNG/JPEG/WebP only, up to 5 MiB, 8192 pixels per edge / 16 megapixels. CSS backgrounds, Canvas and inline SVG graphics need future adapters.
+- **Replace images**: click a normal page image to select a file. Private originals are deduplicated by digest; drafts hold references. Existing dimensions and layout settings remain; intrinsically sized images may change size after replacement and can be adjusted with the width control. Static PNG/JPEG/WebP only, up to 5 MiB, 8192 pixels per edge / 16 megapixels. CSS backgrounds, Canvas and inline SVG graphics need future adapters.
 - **Move and resize**: drag a selected independent text block or adjust its width while retaining the original DOM and flow. Wide-screen positions fall back to the original layout on narrow screens unless a separate narrow-screen position exists. Fixed positioning, existing translation and complex transforms report a clear limitation.
+- **Insert text**: click **插入文字** (Insert text) at the top left of the page, then click a content area. Enter plain text and reuse the typography, movement and width controls. Delete or undo text boxes; narrow screens use document flow by default. Insertion adds a page element; CSS depending on child order may need a project adapter.
 - **Local drafts**: automatic and manual saving, before/after comparisons, and version conflict checks; saving a draft is separate from updating the source.
 - **Full-screen website view**: hide sidebars and app toolbars while keeping floating edit, save and exit controls.
 - **Agent CLI**: read the same drafts, inspect their sources and changes, submit copy, and check publishing status.
@@ -42,7 +43,7 @@ The script builds for the current Mac's architecture and writes these artifacts 
 | `AgentShelf.app` | Native app, including `Contents/Helpers/agentshelf` |
 | `agentshelf` | Standalone CLI for terminals, scripts and agents |
 | `AgentShelf_AgentShelfWebsite.bundle` | Website resources for the standalone CLI; keep beside the CLI when moving it |
-| `AgentShelf-0.1.9-macOS-<architecture>.zip` | App archive generated with `--zip` |
+| `AgentShelf-0.1.10-macOS-<architecture>.zip` | App archive generated with `--zip` |
 
 Local build artifacts use ad-hoc signing. The script does not perform Developer ID signing or Apple notarization.
 

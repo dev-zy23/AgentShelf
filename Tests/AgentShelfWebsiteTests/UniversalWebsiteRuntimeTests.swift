@@ -884,6 +884,102 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
         return try XCTUnwrap(result as? [String: Any])
     }
 
+    func testInsertionGlobalButtonEscAndActualPlacementEditOnlyOneManagedMultilineRecord() async throws {
+        let session = try await load(html: positioningHTML, manifest: manifest(), typography: true, captureEditorControls: true, positioning: true, insertion: true)
+        defer { session.close() }
+        _ = try await session.client("const root=window.fixtureEditorRoots[0];root.querySelector('[data-insert-mode]').click();document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));return true;")
+        let cancelled = try await collect(session)
+        XCTAssertTrue(cancelled.isEmpty)
+        _ = try await session.client("window.fixtureEditorRoots[0].querySelector('[data-insert-mode]').click();return document.querySelector('#canvas').dispatchEvent(new MouseEvent('click',{clientX:180,clientY:140,bubbles:true,cancelable:true}));")
+        let selection = try await session.client("return window.__agentShelfUniversalEditor.selectionState();") as? [String: Any]
+        let id = try XCTUnwrap(selection?["insertionID"] as? String)
+        XCTAssertNotNil(UUID(uuidString: id))
+        XCTAssertEqual(selection?["kind"] as? String, "insertion")
+        let text = "新增的中文第一行\n第二行保留空格  \n\n"
+        let typed = try await session.client("return document.execCommand('insertText',false,text);", arguments: ["text": text])
+        XCTAssertEqual(typed as? Bool, true)
+        let edits = try await collect(session), content = try XCTUnwrap(edits.first?["value"] as? String)
+        let document = try UniversalWebsiteDocument(content: content)
+        XCTAssertEqual(document.manifest.insertions.count, 1)
+        XCTAssertEqual(document.manifest.insertions.first?.text, text)
+        XCTAssertTrue(document.manifest.patches.isEmpty)
+        assertEqual(try await session.page("return document.querySelector('[data-agentshelf-insertion]').textContent;") as? String, text)
+        assertEqual(try await session.client("return window.__agentShelfUniversalEditor.discover().some(item=>item.value.includes('新增的中文')); ") as? Bool, false)
+        _ = try await session.client("document.querySelector('[data-agentshelf-insertion]').dispatchEvent(new MouseEvent('dblclick',{bubbles:true,cancelable:true}));return true;")
+        assertEqual(try await session.client("return window.__agentShelfUniversalEditor.selectionState().insertionID;") as? String, id)
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "短标题")
+    }
+
+    func testLongManagedInsertionStyleMoveWidthDeleteUndoAndRerenderNeverCreateGenericPatches() async throws {
+        let text = String(repeating: "很长的新增文字保留每一行。\n", count: 55)
+        let session = try await load(html: positioningHTML, manifest: manifest(), typography: true, captureEditorControls: true, positioning: true, insertion: true)
+        defer { session.close() }
+        assertEqual(try await session.client("return window.__agentShelfUniversalEditor.insertTextAt({x:180,y:350,text});", arguments: ["text": text]) as? Bool, true)
+        let selectedID = try await session.client("return window.__agentShelfUniversalEditor.selectionState().insertionID;")
+        let id = try XCTUnwrap(selectedID as? String)
+        _ = try await session.client("window.fixtureInsertedNode=document.querySelector('[data-agentshelf-insertion]');return window.__agentShelfUniversalEditor.setTypography({font:'serif',fontSize:24,color:'#224466',weight:600});")
+        assertEqual(try await session.client("return window.__agentShelfUniversalEditor.positionSelection({x:.2,y:.8,width:.3});") as? Bool, true, "Managed text may overflow the container vertically")
+        _ = try await session.client("const control=window.fixtureEditorRoots[0].querySelector('[data-position-width]');control.value='25';control.dispatchEvent(new Event('change',{bubbles:true,composed:true}));return true;")
+        let edits = try await collect(session), content = try XCTUnwrap(edits.first?["value"] as? String)
+        let document = try UniversalWebsiteDocument(content: content)
+        XCTAssertEqual(document.manifest.insertions.first?.text, text)
+        XCTAssertEqual(document.manifest.insertions.first?.position.width, 0.25)
+        XCTAssertEqual(document.manifest.insertions.first?.style?.fontSize, 24)
+        XCTAssertTrue(document.manifest.patches.isEmpty)
+        let panel = try await session.client("const box=window.fixtureEditorRoots[0].querySelector('.panel').getBoundingClientRect();return {top:box.top,bottom:box.bottom,left:box.left,right:box.right,height:innerHeight,width:innerWidth};") as? [String: Double]
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(panel?["top"]), 0)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(panel?["bottom"]), try XCTUnwrap(panel?["height"]))
+        XCTAssertLessThanOrEqual(try XCTUnwrap(panel?["right"]), try XCTUnwrap(panel?["width"]))
+        _ = try await session.client("window.fixtureEditorRoots[0].querySelector('[data-remove-insertion]').click();return true;")
+        assertEqual(try await session.page("return document.querySelectorAll('[data-agentshelf-insertion]').length;") as? Int, 0)
+        _ = try await session.client("window.fixtureEditorRoots[0].querySelector('[data-history=undo]').click();return true;")
+        assertEqual(try await session.client("return document.querySelector('[data-agentshelf-insertion]')===window.fixtureInsertedNode;") as? Bool, true)
+        assertEqual(try await session.client("return window.__agentShelfUniversalEditor.selectionState().insertionID;") as? String, id)
+        _ = try await session.page("document.querySelector('#canvas').innerHTML='<p>站点脚本重新渲染</p>';return true;")
+        try await eventually { try await session.client("return document.querySelector('[data-agentshelf-insertion]')===window.fixtureInsertedNode;") as? Bool == true }
+        assertEqual(try await session.page("return document.querySelector('[data-agentshelf-insertion]').textContent;") as? String, text)
+    }
+
+    func testInsertionColdRuntimePreservesPlainTextTypographyAndCompactFlow() async throws {
+        let id = UUID().uuidString, text = "发布后的新增文字\n仍是纯文本 <script>\n\n"
+        var doc = manifest()
+        doc["insertions"] = [["id": id, "pagePath": "/", "text": text, "style": ["fontSize": 24, "color": "#224466", "weight": 600],
+            "position": ["container": ["selector": "#canvas", "tag": "section"], "x": 0.2, "y": 0.3, "width": 0.4, "coordinateSpace": "relative", "breakpoint": "base"]]]
+        let html = positioningHTML.replacingOccurrences(of: "</head>", with: "<script defer src=\"agentshelf-runtime.js\"></script></head>")
+        let session = try await load(html: html, manifest: doc, production: true,
+            extra: ["agentshelf.design.json": try JSONSerialization.data(withJSONObject: doc), "agentshelf-runtime.js": Data(try source("UniversalWebsiteRuntime.js").utf8)])
+        defer { session.close() }
+        try await eventually { try await session.page("return document.querySelector('[data-agentshelf-insertion]')?.textContent;") as? String == text }
+        assertEqual(try await session.page("return getComputedStyle(document.querySelector('[data-agentshelf-insertion]')).position;") as? String, "absolute")
+        assertEqual(try await session.page("return getComputedStyle(document.querySelector('[data-agentshelf-insertion]')).color;") as? String, "rgb(34, 68, 102)")
+        assertEqual(try await session.page("return document.querySelector('[data-agentshelf-insertion]').querySelectorAll('script').length;") as? Int, 0)
+        session.view.setFrameSize(NSSize(width: 375, height: 640))
+        try await eventually { try await session.page("return getComputedStyle(document.querySelector('[data-agentshelf-insertion]')).position;") as? String == "static" }
+        assertEqual(try await session.page("return document.querySelector('[data-agentshelf-insertion]').textContent;") as? String, text)
+        assertEqual(try await session.page("return document.querySelector('[data-agentshelf-insertion]').getBoundingClientRect().height>0;") as? Bool, true)
+    }
+
+    func testEmptyBodyInsertionAndCapabilityGuardsDoNotPublishPlaceholderText() async throws {
+        let html = #"<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;min-height:100vh}</style><script type="application/json">{"data":"only"}</script></head><body></body></html>"#
+        let disabled = try await load(html: html, manifest: manifest(), captureEditorControls: true)
+        defer { disabled.close() }
+        assertEqual(try await disabled.client("return window.__agentShelfUniversalEditor.beginTextInsertion();") as? Bool, false)
+        assertEqual(try await disabled.client("return window.__agentShelfUniversalEditor.insertTextAt({x:100,y:120});") as? Bool, false)
+        let disabledEdits = try await collect(disabled)
+        XCTAssertTrue(disabledEdits.isEmpty)
+        let session = try await load(html: html, manifest: manifest(), captureEditorControls: true, insertion: true)
+        defer { session.close() }
+        assertEqual(try await session.client("return window.__agentShelfUniversalEditor.insertTextAt({x:-1,y:120});") as? Bool, false)
+        let invalidEdits = try await collect(session)
+        XCTAssertTrue(invalidEdits.isEmpty)
+        assertEqual(try await session.client("return window.__agentShelfUniversalEditor.insertTextAt({x:100,y:120});") as? Bool, true)
+        let values = try await collect(session), content = try XCTUnwrap(values.first?["value"] as? String)
+        let document = try UniversalWebsiteDocument(content: content)
+        XCTAssertEqual(document.manifest.insertions.first?.text, "")
+        XCTAssertFalse(content.contains("输入文字，可保留"))
+        assertEqual(try await session.page("return document.querySelector('[data-agentshelf-insertion]').textContent;") as? String, "")
+    }
+
     func testStaleImageReceiptNeverReplacesAChangedSelectionButRetainsNativeRegistry() async throws {
         let image = try imageFixture(), replacement = try imageFixture(width: 6)
         let session = try await load(html: imageHTML, manifest: manifest(), images: true,
@@ -962,7 +1058,7 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
     }
     private func load(html: String, manifest: [String: Any], editing: Bool = true, production: Bool = false,
                       typography: Bool = false, legacyAlias: Bool = false, images: Bool = false,
-                      entry: String = "index.html", extra: [String: Data] = [:], pagePath: String = "/", initialPath: String? = nil, maximumAssetBytes: Int = 5 * 1024 * 1024, assetRootPath: String = "./", captureEditorControls: Bool = false, positioning: Bool = false) async throws -> Session {
+                      entry: String = "index.html", extra: [String: Data] = [:], pagePath: String = "/", initialPath: String? = nil, maximumAssetBytes: Int = 5 * 1024 * 1024, assetRootPath: String = "./", captureEditorControls: Bool = false, positioning: Bool = false, insertion: Bool = false) async throws -> Session {
         let loaded = expectation(description: "Independent universal fixture loaded")
         var resources = extra; resources[entry] = Data(html.utf8)
         let url = URL(string: "universal-fixture://preview/" + (initialPath ?? entry))!
@@ -979,7 +1075,7 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
                 // changing shadow mode or exposing any production test API.
                 configuration.userContentController.addUserScript(WKUserScript(source: "window.fixtureEditorRoots=[];const fixtureAttachShadow=Element.prototype.attachShadow;Element.prototype.attachShadow=function(options){const root=fixtureAttachShadow.call(this,options);window.fixtureEditorRoots.push(root);return root;};", injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
             }
-            let data = try JSONSerialization.data(withJSONObject: ["nonce": nonce, "pagePath": pagePath, "document": manifest, "editing": editing, "routeMode": legacyAlias ? "declared" : "location", "maximumAssetBytes": maximumAssetBytes, "assetRootPath": assetRootPath, "capabilities": ["text": true, "typography": typography, "images": images, "positioning": positioning]], options: [.sortedKeys])
+            let data = try JSONSerialization.data(withJSONObject: ["nonce": nonce, "pagePath": pagePath, "document": manifest, "editing": editing, "routeMode": legacyAlias ? "declared" : "location", "maximumAssetBytes": maximumAssetBytes, "assetRootPath": assetRootPath, "capabilities": ["text": true, "typography": typography, "images": images, "positioning": positioning, "insertion": insertion]], options: [.sortedKeys])
             let config = String(decoding: data, as: UTF8.self)
             let bridge = try source("UniversalWebsiteEditorBridge.js").replacingOccurrences(of: "__AGENTSHELF_UNIVERSAL_CONFIG__", with: config)
             let legacy = legacyAlias ? "Object.defineProperty(window,'__agentShelfEditor',{value:Object.freeze({collect(){return [{id:'/legacy/original',value:'old',nonce:'fixture'}];}}),configurable:false});\n" : ""
