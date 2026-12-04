@@ -89,6 +89,36 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
         assertEqual(try await session.page("return document.querySelector('#dropdown').getAttribute('aria-expanded');") as? String, "true")
     }
 
+    func testEditingReusedDynamicTextKeepsSeparateSourceIdentitiesAndSurvivesColdRuntime() async throws {
+        let session = try await load(html: dynamicHTML, manifest: manifest())
+        defer { session.close() }
+        try await type("甲的第一版修改", selector: "#card > h2", in: session)
+        _ = try await session.page("document.querySelector('#switch').click();return true;")
+        try await eventually { try await session.page("return document.querySelector('#card h2').textContent;") as? String == "乙标题" }
+        try await type("乙的独立修改", selector: "#card > h2", in: session)
+        _ = try await session.page("window.paintFixture(0);return true;")
+        try await eventually { try await session.page("return document.querySelector('#card h2').textContent;") as? String == "甲的第一版修改" }
+        let anchor = try await session.client("return window.__agentShelfUniversalEditor.discover().find(item=>item.anchor.selector==='#card > h2').anchor;") as? [String: Any]
+        XCTAssertEqual(anchor?["exact"] as? String, "甲标题", "Re-selecting an applied edit must retain its original source identity")
+        try await type("甲的最终修改", selector: "#card > h2", in: session)
+        let edits = try await collect(session), content = try XCTUnwrap(edits.first?["value"] as? String)
+        let document = try UniversalWebsiteDocument(content: content)
+        XCTAssertEqual(document.manifest.patches.count, 2)
+        XCTAssertEqual(document.manifest.patches.first { $0.anchor.exact == "甲标题" }?.text, "甲的最终修改")
+        XCTAssertEqual(document.manifest.patches.first { $0.anchor.exact == "乙标题" }?.text, "乙的独立修改")
+        assertEqual(try await session.page("return document.querySelector('aside h2').textContent;") as? String, "甲标题")
+        let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any])
+        let html = dynamicHTML.replacingOccurrences(of: "</head>", with: "<script defer src=\"agentshelf-runtime.js\"></script></head>")
+        let reopened = try await load(html: html, manifest: doc, production: true,
+            extra: ["agentshelf.design.json": Data(content.utf8), "agentshelf-runtime.js": Data(try source("UniversalWebsiteRuntime.js").utf8)])
+        defer { reopened.close() }
+        try await eventually { try await reopened.page("return document.querySelector('#card h2').textContent;") as? String == "甲的最终修改" }
+        _ = try await reopened.page("document.querySelector('#switch').click();return true;")
+        try await eventually { try await reopened.page("return document.querySelector('#card h2').textContent;") as? String == "乙的独立修改" }
+        _ = try await reopened.page("document.querySelector('#switch').click();return true;")
+        try await eventually { try await reopened.page("return document.querySelector('#card h2').textContent;") as? String == "甲的最终修改" }
+    }
+
     func testFloatingTextareaPreservesChineseNewlinesAndPostsValidatedManifestShape() async throws {
         let session = try await load(html: staticHTML, manifest: manifest())
         defer { session.close() }
@@ -192,6 +222,125 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
         assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "站点后来更新了文字")
     }
 
+    func testTypographyOverridesImportantRulesAndInlineStylesThenRestoresValuesAndPriorities() async throws {
+        for inlineImportant in [false, true] {
+            let session = try await load(html: importantTypographyHTML(inline: inlineImportant), manifest: manifest(), typography: true)
+            defer { session.close() }
+            let original = try await typographyState(session)
+            XCTAssertEqual(original["computed:color"], "rgb(17, 34, 51)")
+            XCTAssertEqual(original["computed:font-size"], inlineImportant ? "18px" : "15px")
+            _ = try await session.client("const editor=window.__agentShelfUniversalEditor;editor.select(editor.discover().find(item=>item.anchor.selector==='#heading').anchor);return editor.setTypography({font:'monospace',fontSize:32,color:'#2468ac',alignment:'right',weight:800});")
+            let changed = try await typographyState(session)
+            XCTAssertEqual(changed["computed:font-size"], "32px")
+            XCTAssertEqual(changed["computed:color"], "rgb(36, 104, 172)")
+            XCTAssertEqual(changed["computed:text-align"], "right")
+            XCTAssertEqual(changed["computed:font-weight"], "800")
+            XCTAssertTrue(changed["computed:font-family"]?.contains("Menlo") == true)
+            for property in ["font-family", "font-size", "color", "text-align", "font-weight"] {
+                XCTAssertEqual(changed["priority:" + property], "important")
+            }
+            _ = try await session.client("return window.__agentShelfUniversalEditor.undo();")
+            let undone = try await typographyState(session)
+            XCTAssertEqual(undone, original)
+            _ = try await session.client("return window.__agentShelfUniversalEditor.redo();")
+            let redone = try await typographyState(session)
+            XCTAssertEqual(redone, changed)
+            _ = try await session.client("return window.__agentShelfUniversalEditor.setTypography({font:null,fontSize:null,color:null,alignment:null,weight:null});")
+            let cleared = try await typographyState(session)
+            XCTAssertEqual(cleared, original)
+            let edits = try await collect(session)
+            XCTAssertTrue(edits.isEmpty, "Clearing typography must restore the baseline manifest")
+            _ = try await session.client("const editor=window.__agentShelfUniversalEditor;editor.setTypography({fontSize:40,color:'#abcdef'});editor.destroy();return true;")
+            let destroyed = try await typographyState(session)
+            XCTAssertEqual(destroyed, original, "Destroy must restore original inline priorities as well as values")
+        }
+    }
+
+    func testPriorityOnlyAuthorMutationIsReappliedAndItsLatestPrioritySurvivesClear() async throws {
+        let control = try await load(html: importantTypographyHTML(inline: false), manifest: manifest(), production: true)
+        defer { control.close() }
+        let sourceRule = try await control.page("const node=document.querySelector('#heading'),rule=Array.from(document.styleSheets).flatMap(sheet=>Array.from(sheet.cssRules)).find(rule=>rule.selectorText==='#heading');const before=getComputedStyle(node).color;node.style.setProperty('color','#2468ac','');return {priority:rule.style.getPropertyPriority('color'),value:rule.style.getPropertyValue('color'),before,after:getComputedStyle(node).color};") as? [String: String]
+        XCTAssertEqual(sourceRule?["priority"], "important")
+        XCTAssertEqual(sourceRule?["value"], "rgb(17, 34, 51)")
+        XCTAssertEqual(sourceRule?["before"], "rgb(17, 34, 51)")
+        XCTAssertEqual(sourceRule?["after"], "rgb(17, 34, 51)", "The external important rule must defeat a normal inline declaration without any editor runtime")
+        let session = try await load(html: importantTypographyHTML(inline: true), manifest: manifest(), typography: true)
+        defer { session.close() }
+        _ = try await session.client("const editor=window.__agentShelfUniversalEditor;editor.select(editor.discover().find(item=>item.anchor.selector==='#heading').anchor);return editor.setTypography({color:'#2468ac'});")
+        _ = try await session.page("const node=document.querySelector('#heading');node.style.setProperty('color',node.style.getPropertyValue('color'),'');return true;")
+        try await eventually { try await session.page("return document.querySelector('#heading').style.getPropertyPriority('color');") as? String == "important" }
+        _ = try await session.client("return window.__agentShelfUniversalEditor.setTypography({color:null});")
+        let cleared = try await typographyState(session)
+        XCTAssertEqual(cleared["inline:color"], "rgb(36, 104, 172)")
+        XCTAssertEqual(cleared["priority:color"], "", "Clearing must preserve the site's later inline priority change")
+        XCTAssertEqual(cleared["computed:color"], "rgb(17, 34, 51)", "The original author important rule becomes effective again")
+    }
+
+    func testClearingColorOnlyWithoutOriginalInlineDeclarationRestoresExternalImportantRule() async throws {
+        let session = try await load(html: importantTypographyHTML(inline: false), manifest: manifest(), typography: true)
+        defer { session.close() }
+        let original = try await typographyState(session)
+        XCTAssertEqual(original["inline:color"], "")
+        XCTAssertEqual(original["computed:color"], "rgb(17, 34, 51)")
+        _ = try await session.client("const editor=window.__agentShelfUniversalEditor;editor.select(editor.discover().find(item=>item.anchor.selector==='#heading').anchor);return editor.setTypography({color:'#2468ac'});")
+        let changed = try await typographyState(session)
+        XCTAssertEqual(changed["computed:color"], "rgb(36, 104, 172)")
+        _ = try await session.client("return window.__agentShelfUniversalEditor.setTypography({color:null});")
+        let cleared = try await typographyState(session)
+        XCTAssertEqual(cleared, original)
+    }
+
+    func testColdRuntimeTypographyOverridesImportantStylesWithoutEditorDependency() async throws {
+        let doc = manifest(patches: [["id": UUID().uuidString, "pagePath": "/", "anchor": ["selector": "#heading", "tag": "h1"],
+            "style": ["font": "monospace", "fontSize": 32, "color": "#2468ac", "alignment": "right", "weight": 800]]])
+        let html = importantTypographyHTML(inline: true).replacingOccurrences(of: "</head>", with: "<script defer src=\"agentshelf-runtime.js\"></script></head>")
+        let session = try await load(html: html, manifest: doc, production: true,
+            extra: ["agentshelf.design.json": try JSONSerialization.data(withJSONObject: doc), "agentshelf-runtime.js": Data(try source("UniversalWebsiteRuntime.js").utf8)])
+        defer { session.close() }
+        try await eventually { try await session.page("return getComputedStyle(document.querySelector('#heading')).fontSize;") as? String == "32px" }
+        let state = try await typographyState(session)
+        XCTAssertEqual(state["computed:color"], "rgb(36, 104, 172)")
+        XCTAssertEqual(state["computed:text-align"], "right")
+        XCTAssertEqual(state["computed:font-weight"], "800")
+        for property in ["font-family", "font-size", "color", "text-align", "font-weight"] { XCTAssertEqual(state["priority:" + property], "important") }
+        assertEqual(try await session.page("return typeof window.__agentShelfUniversalEditor;") as? String, "undefined")
+    }
+
+    func testClickingLinkTextSelectsAndEditsWithoutNavigationWhileReadOnlyKeepsLinkBehavior() async throws {
+        let html = ##"<!doctype html><html><body><p><a id="link" href="#destination"><span>可选择的链接文字</span></a></p><button id="menu" onclick="this.dataset.open='true'">普通菜单</button></body></html>"##
+        let session = try await load(html: html, manifest: manifest(), typography: true)
+        defer { session.close() }
+        let selected = try await session.client("const node=document.querySelector('#link span'),range=document.createRange();range.selectNodeContents(node);const rect=range.getBoundingClientRect();return node.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,clientX:rect.left+rect.width/2,clientY:rect.top+rect.height/2}));")
+        XCTAssertEqual(selected as? Bool, false, "The first editing click must prevent the link's default navigation")
+        assertEqual(try await session.page("return location.hash;") as? String, "")
+        let inserted = try await session.client("document.execCommand('selectAll');return document.execCommand('insertText',false,'修改链接文案');")
+        XCTAssertEqual(inserted as? Bool, true, "The link click must focus the actual floating textarea")
+        let values = try await collect(session)
+        let document = try UniversalWebsiteDocument(content: try XCTUnwrap(values.first?["value"] as? String))
+        XCTAssertEqual(document.manifest.patches.first?.text, "修改链接文案")
+        XCTAssertEqual(document.manifest.patches.first?.anchor.exact, "可选择的链接文字")
+        assertEqual(try await session.page("document.querySelector('#menu').click();return document.querySelector('#menu').dataset.open;") as? String, "true")
+        let preview = try await load(html: html, manifest: manifest(), editing: false, typography: true)
+        defer { preview.close() }
+        let normalClick = try await preview.client("const node=document.querySelector('#link span'),range=document.createRange();range.selectNodeContents(node);const rect=range.getBoundingClientRect();return node.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,clientX:rect.left+rect.width/2,clientY:rect.top+rect.height/2}));")
+        XCTAssertEqual(normalClick as? Bool, true)
+        try await eventually { try await preview.page("return location.hash;") as? String == "#destination" }
+        XCTAssertFalse(preview.harness.messages.contains { $0["id"] != nil || $0["kind"] as? String == "universalAsset" })
+    }
+
+    private func importantTypographyHTML(inline: Bool) -> String {
+        let attributes = inline ? #" style="font-family:serif!important;font-size:18px!important;color:#112233!important;text-align:left!important;font-weight:300!important""# : ""
+        return """
+        <!doctype html><html><head><meta charset="utf-8"><style>
+        #heading{font-family:serif!important;font-size:15px!important;color:#112233!important;text-align:left!important;font-weight:300!important}
+        </style></head><body><h1 id="heading"\(attributes)>字体优先级夹具</h1></body></html>
+        """
+    }
+    private func typographyState(_ session: Session) async throws -> [String: String] {
+        let result = try await session.page("const node=document.querySelector('#heading'),computed=getComputedStyle(node),state={};for(const property of ['font-family','font-size','color','text-align','font-weight']){state['inline:'+property]=node.style.getPropertyValue(property);state['priority:'+property]=node.style.getPropertyPriority(property);state['computed:'+property]=computed.getPropertyValue(property);}return state;")
+        return try XCTUnwrap(result as? [String: String])
+    }
+
     func testLegacyFieldKeepsItsOwnPlaintextEditingAndImmutableCollectAlias() async throws {
         let html = #"<!doctype html><html><body><h1 id="legacy" data-agentshelf-field="/pages/home/title" contenteditable="plaintext-only">原字段正文</h1></body></html>"#
         let session = try await load(html: html, manifest: manifest(), typography: true, legacyAlias: true)
@@ -246,6 +395,23 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
         assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "新页面正文")
         let selected = try await session.client("const editor=window.__agentShelfUniversalEditor;return editor.select(editor.discover().find(item=>item.anchor.selector==='#heading').anchor);")
         XCTAssertEqual(selected as? Bool, false)
+    }
+
+    func testReadOnlyPushStateNotifiesNativeWithoutAnyDOMMutationOrEditingCapability() async throws {
+        let doc = manifest(patches: [patch("#heading", tag: "h1", exact: "独立静态网页", value: "仅首页补丁")])
+        let session = try await load(html: staticHTML, manifest: doc, editing: false)
+        defer { session.close() }
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "仅首页补丁")
+        _ = try await session.page("history.pushState({},'', '/readonly-next?id=B');return true;")
+        try await eventually { session.harness.messages.contains { $0["kind"] as? String == "universalRoute" } }
+        let route = try XCTUnwrap(session.harness.messages.last { $0["kind"] as? String == "universalRoute" })
+        XCTAssertEqual(route["path"] as? String, "/readonly-next?id=B")
+        XCTAssertEqual(route["nonce"] as? String, session.nonce)
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "独立静态网页", "Old-page patches must stop applying before Native remounts the new route")
+        assertEqual(try await session.client("return document.querySelectorAll('[data-agentshelf-editor-ui]').length;") as? Int, 0)
+        let edits = try await collect(session)
+        XCTAssertTrue(edits.isEmpty)
+        XCTAssertFalse(session.harness.messages.contains { $0["id"] != nil || $0["kind"] as? String == "universalAsset" })
     }
 
     func testUnresolvedPatchStatusReportsInitialCountAndRecoveryWithoutDuplicateOrRouteCounts() async throws {

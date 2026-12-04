@@ -216,6 +216,25 @@ final class UniversalWebsiteLifecycleTests: XCTestCase {
         XCTAssertNil(fixture.editor.error)
     }
 
+    func testReadOnlyHTMLLinkPreservesQueryAndSelectsTheMatchingNestedEntryWithoutDirtyingDraft() async throws {
+        let fixture = try await fixture(files: [
+            "index.html": "<html><head></head><body><h1>Root</h1><a id=\"next\" href=\"products/?item=2\">Products</a></body></html>",
+            "products/index.html": "<html><head></head><body><h1 id=\"heading\">Nested product</h1><p id=\"query\"></p><script>document.querySelector('#query').textContent=location.search;</script></body></html>"
+        ])
+        try await ready(fixture)
+        await fixture.editor.toggleEditing()
+        try await ready(fixture)
+        _ = try await evaluate("document.querySelector('#next').click();return true;", fixture: fixture, world: .page)
+        try await waitFor { fixture.editor.selectedPageID == "/products/?item=2" }
+        try await ready(fixture)
+        XCTAssertEqual(fixture.editor.preview?.entryPath, "products/index.html")
+        let text = try await evaluate("return document.querySelector('#query').textContent;", fixture: fixture)
+        XCTAssertEqual(text as? String, "?item=2")
+        XCTAssertFalse(fixture.editor.hasChanges)
+        XCTAssertTrue(fixture.editor.document?.persistentUniversalManifest.pages.allSatisfy { $0.path != "/products/?item=2" } == true)
+        XCTAssertNil(fixture.editor.error)
+    }
+
     private func fixtureWithAnUneditedDiscoveredRoute() async throws -> Fixture {
         let fixture = try await fixture(files: [
             "index.html": "<html><head><script defer src=\"/app.js\"></script></head><body><div id=\"app\"></div></body></html>",

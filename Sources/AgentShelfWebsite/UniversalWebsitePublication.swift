@@ -18,6 +18,7 @@ public enum UniversalWebsitePublicationError: Error, LocalizedError, Sendable {
 public enum UniversalWebsitePublication {
     public static let manifestPath = UniversalWebsiteDocument.manifestPath
     public static let runtimePath = UniversalWebsiteDocument.runtimePath
+    public static let runtimeLicensePath = "agentshelf-LICENSE.txt"
     public static let rootCandidates = ["", "public", "dist", "build", "out"]
     private static let startMarker = "<!-- AgentShelf:runtime:start -->"
     private static let endMarker = "<!-- AgentShelf:runtime:end -->"
@@ -34,6 +35,7 @@ public enum UniversalWebsitePublication {
 
     public static func isBrowserResource(_ path: String) -> Bool {
         guard safePath(path) else { return false }
+        if path == runtimeLicensePath { return true }
         let name = (path as NSString).lastPathComponent.lowercased()
         let excluded: Set<String> = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "composer.json", "composer.lock",
             "deno.json", "deno.jsonc", "bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml", "jsconfig.json"]
@@ -118,7 +120,10 @@ public enum UniversalWebsitePublication {
             throw WebsiteSourceError.changed
         }
         let legacy = filename == "content.json"
-        var files: [String: Data] = [filename: Data(try document.encodedContent().utf8), runtimePath: try runtimeData()]
+        let license = try runtimeLicenseData()
+        if let existing = snapshot.resources[runtimeLicensePath], existing != license { throw WebsiteSourceError.changed }
+        var files: [String: Data] = [filename: Data(try document.encodedContent().utf8),
+                                   runtimePath: try runtimeData(), runtimeLicensePath: license]
         for entry in Set(manifest.pages.map(\.entryPath)) {
             guard safePath(entry), let html = snapshot.resources[entry] else { throw WebsiteSourceError.missingResource }
             files[entry] = try bootstrapHTML(html, entryPath: entry, manifestFilename: filename, legacy: legacy)
@@ -159,10 +164,13 @@ public enum UniversalWebsitePublication {
     }
 
     private static func runtimeData() throws -> Data {
-        let name = "AgentShelf_AgentShelfWebsite.bundle"
-        let candidates = [Bundle.main.resourceURL?.appendingPathComponent(name), Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/" + name)]
-        let bundle = candidates.compactMap { $0 }.compactMap { Bundle(url: $0) }.first ?? .module
-        guard let url = bundle.url(forResource: "UniversalWebsiteRuntime", withExtension: "js"),
+        guard let url = WebsitePreviewBuilder.resourceBundle.url(forResource: "UniversalWebsiteRuntime", withExtension: "js"),
+              let data = try? Data(contentsOf: url), !data.isEmpty else { throw UniversalWebsitePublicationError.invalidRuntime }
+        return data
+    }
+
+    private static func runtimeLicenseData() throws -> Data {
+        guard let url = WebsitePreviewBuilder.resourceBundle.url(forResource: "AgentshelfRuntimeLicense", withExtension: "txt"),
               let data = try? Data(contentsOf: url), !data.isEmpty else { throw UniversalWebsitePublicationError.invalidRuntime }
         return data
     }

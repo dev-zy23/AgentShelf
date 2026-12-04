@@ -5,17 +5,18 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">Edit your website in place. Hand the draft to your agent.</p>
-<p align="center"><strong>0.1.6 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.1.7 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 
 AgentShelf is a native Mac editor for website copy. Connect a GitHub repository and branch, or open a local website folder, edit text on the page, and save a local draft. Review and write the changes back yourself, or hand them to an agent for committing and publishing. A menu bar entry and a Q&A archive are also included. The current interface is in Simplified Chinese.
 
-**0.1.6 revision**: generic text editing for ordinary HTML/JS/CSS and existing build output, using the same local/GitHub drafts and agent handoff. Changes use a portable design manifest and production runtime rather than rewriting the live DOM; existing content.json sites remain compatible.
+**0.1.7 revision**: a floating text toolbar adds font, size, color, weight and alignment. Styles are saved, undone and published with the text, while compatible templates retain their original text editing behavior.
 
 ## Features
 
 - **Edit on the page**: double-click visible website text, or click mapped fields in compatible templates, while preserving the original page structure; switch between editing and preview modes.
 - **Two sources**: select a GitHub account, accessible repository and branch, or open a local project root or `public` folder.
+- **Typography**: select system, sans-serif, serif or monospace fonts; adjust 8–200px size, color, weight and alignment for the selected text's element, with undo / redo.
 - **Local drafts**: automatic and manual saving, before/after comparisons, and version conflict checks; saving a draft is separate from updating the source.
 - **Full-screen website view**: hide sidebars and app toolbars while keeping floating edit, save and exit controls.
 - **Agent CLI**: read the same drafts, inspect their sources and changes, submit copy, and check publishing status.
@@ -38,7 +39,8 @@ The script builds for the current Mac's architecture and writes these artifacts 
 | --- | --- |
 | `AgentShelf.app` | Native app, including `Contents/Helpers/agentshelf` |
 | `agentshelf` | Standalone CLI for terminals, scripts and agents |
-| `AgentShelf-0.1.6-macOS-<architecture>.zip` | App archive generated with `--zip` |
+| `AgentShelf_AgentShelfWebsite.bundle` | Website resources for the standalone CLI; keep beside the CLI when moving it |
+| `AgentShelf-0.1.7-macOS-<architecture>.zip` | App archive generated with `--zip` |
 
 Local build artifacts use ad-hoc signing. The script does not perform Developer ID signing or Apple notarization.
 

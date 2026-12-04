@@ -552,12 +552,28 @@ final class WebsiteEditorModel: ObservableObject {
 
     func prepareForTermination() async throws {
         terminating = true
+        loadTask?.cancel(); loadDeadlineTask?.cancel(); draftTask?.cancel(); publicationTask?.cancel()
+        loading = false; loadProgress = nil; loadStartedAt = nil; loadFailure = nil
+        loadDeadlineTask = nil; timedOutGeneration = nil
+        if publishing {
+            // The write task also checks publication after its receipt is saved.
+            // Await only the write phase; even a cancelled OS read can remain
+            // blocked indefinitely. This independent watcher keeps an outer
+            // cancellation from abandoning an in-flight write receipt.
+            let writeFinished = Task { @MainActor [self] in
+                for await active in $publishing.values {
+                    if !active { return }
+                }
+            }
+            await writeFinished.value
+        }
+        generation += 1; pageGeneration += 1
+        // Once publishing is false, this task can only be checking read-only
+        // publication status; its source write and receipt handling are done.
+        publishTask?.cancel(); publicationTask?.cancel()
+        loadTask = nil; publicationTask = nil
         do { try await preserveCurrentDraft() }
         catch { terminating = false; throw error }
-        loadTask?.cancel(); loadDeadlineTask?.cancel(); draftTask?.cancel(); publicationTask?.cancel()
-        await loadTask?.value
-        await publishTask?.value
-        await publicationTask?.value
         webView.release()
         if let folderAccess { folderAccess.stopAccessingSecurityScopedResource() }
     }

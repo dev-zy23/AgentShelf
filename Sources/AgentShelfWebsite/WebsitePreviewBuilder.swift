@@ -1,5 +1,7 @@
 import Foundation
 
+private final class WebsiteResourceBundleMarker: NSObject {}
+
 public struct WebsiteInlineEdit: Codable, Sendable, Equatable {
     public let id: String
     public let value: String
@@ -134,7 +136,8 @@ public enum WebsitePreviewBuilder {
     public static func isSafeResourcePath(_ path: String) -> Bool {
         guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\\"), !path.contains("?"), !path.contains("#"),
               !path.contains("%"), !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-              WebsiteLimits.resourceExtensions.contains((path as NSString).pathExtension.lowercased()) else { return false }
+              (path == UniversalWebsitePublication.runtimeLicensePath ||
+               WebsiteLimits.resourceExtensions.contains((path as NSString).pathExtension.lowercased())) else { return false }
         return path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
     }
 
@@ -161,10 +164,42 @@ public enum WebsitePreviewBuilder {
     }
 
     static var resourceBundle: Bundle {
+        // Under Xcode's xctest host, Bundle.main is the developer-tool runner.
+        // The module's owning bundle (or another loaded test bundle) contains
+        // the package resources; do not rely on a compiled development path.
+        let owners = [Bundle.main, Bundle(for: WebsiteResourceBundleMarker.self)] + Bundle.allBundles
+        var seen = Set<String>()
+        for owner in owners where seen.insert(owner.bundleURL.path).inserted {
+            if let resources = findResourceBundle(executableURL: owner.executableURL, mainResourceURL: owner.resourceURL,
+                                                 mainBundleURL: owner.bundleURL) { return resources }
+        }
+        return Bundle.main
+    }
+
+    static func findResourceBundle(executableURL: URL?, mainResourceURL: URL?, mainBundleURL: URL) -> Bundle? {
+        resourceBundleCandidates(executableURL: executableURL, mainResourceURL: mainResourceURL,
+                                 mainBundleURL: mainBundleURL).compactMap(Bundle.init(url:)).first
+    }
+
+    static func resourceBundleCandidates(executableURL: URL?, mainResourceURL: URL?, mainBundleURL: URL) -> [URL] {
         let name = "AgentShelf_AgentShelfWebsite.bundle"
-        let candidates = [Bundle.main.resourceURL?.appendingPathComponent(name),
-            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/" + name)]
-        for case let candidate? in candidates { if let bundle = Bundle(url: candidate) { return bundle } }
-        return .module
+        var candidates: [URL] = []
+        if let mainResourceURL { candidates.append(mainResourceURL.appendingPathComponent(name)) }
+        candidates.append(mainBundleURL.appendingPathComponent("Contents/Resources/" + name))
+        candidates.append(mainBundleURL.appendingPathComponent(name))
+        if let executableURL {
+            // Bundle.main may describe the helper directory rather than its
+            // enclosing .app. Resolve CLI symlinks before looking beside the
+            // actual executable or in Contents/Resources.
+            let directory = executableURL.resolvingSymlinksInPath().deletingLastPathComponent()
+            candidates.append(directory.appendingPathComponent(name))
+            candidates.append(directory.deletingLastPathComponent().appendingPathComponent("Resources/" + name))
+        }
+        if mainBundleURL.pathExtension == "xctest" {
+            // SwiftPM can leave test resources beside its generated test bundle.
+            candidates.append(mainBundleURL.deletingLastPathComponent().appendingPathComponent(name))
+        }
+        var seen = Set<String>()
+        return candidates.map(\.standardizedFileURL).filter { seen.insert($0.path).inserted }
     }
 }

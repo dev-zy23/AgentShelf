@@ -501,7 +501,7 @@ private final class WebsiteResourceHandler: NSObject, WKURLSchemeHandler {
         let requestNonce = documentURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "render" })?.value }
         if let requestNonce, requestNonce != currentNonce { task.didFailWithError(URLError(.cancelled)); return }
         guard let data else { failure?(path); task.didFailWithError(WebsiteSourceError.missingResource); return }
-        let mime: [String: String] = ["html": "text/html", "htm": "text/html", "css": "text/css", "js": "text/javascript", "mjs": "text/javascript", "json": "application/json", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "gif": "image/gif", "ico": "image/x-icon", "woff": "font/woff", "woff2": "font/woff2", "ttf": "font/ttf"]
+        let mime: [String: String] = ["html": "text/html", "htm": "text/html", "css": "text/css", "js": "text/javascript", "mjs": "text/javascript", "json": "application/json", "txt": "text/plain", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "gif": "image/gif", "ico": "image/x-icon", "woff": "font/woff", "woff2": "font/woff2", "ttf": "font/ttf"]
         let type = mime[(path as NSString).pathExtension.lowercased()] ?? "application/octet-stream"
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
             "Content-Type": type + ((type.hasPrefix("text/") || type == "application/json" || type == "image/svg+xml") ? "; charset=utf-8" : ""),

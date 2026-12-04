@@ -44,7 +44,7 @@
     }
     return false;
   }
-  const routeTimer = editing && config.routeMode !== 'declared' ? setInterval(checkRoute, 100) : null;
+  const routeTimer = config.routeMode !== 'declared' ? setInterval(checkRoute, 100) : null;
   window.addEventListener('hashchange', checkRoute); window.addEventListener('popstate', checkRoute);
   const patchKey = anchor => shared.keyFor(anchor);
   function uuid() {
@@ -185,6 +185,14 @@
     const target = textAtEvent(event);
     if (target) open(target.anchor, target.node, true);
   }
+  function selectLinkText(event) {
+    if (!editing || !(event.target instanceof Element) || !event.target.closest('a') || event.target.closest('img,[data-agentshelf-field]')) return;
+    const target = textAtEvent(event);
+    if (!target || !event.target.closest('a').contains(target.node)) return;
+    const range = document.createRange(); range.selectNodeContents(target.node);
+    const hit = Array.from(range.getClientRects()).some(rect => event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom);
+    if (hit && open(target.anchor, target.node)) { event.preventDefault(); event.stopPropagation(); }
+  }
   function selectImage(event) {
     if (!canImages || !(event.target instanceof Element)) return;
     const node = event.target.closest('img'), target = runtime.discoverImages().find(item => item.node === node);
@@ -259,7 +267,7 @@
     host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
     const shadow = host.attachShadow({ mode: 'closed' });
     // Static chrome only: website/user text is assigned via textarea.value.
-    shadow.innerHTML = `<style>:host{all:initial;font:13px -apple-system,BlinkMacSystemFont,sans-serif;color:#111}*{box-sizing:border-box}[hidden]{display:none!important}.outline{position:fixed;border:2px solid #087ea4;border-radius:3px;pointer-events:none}.panel{position:fixed;pointer-events:auto;background:white;border:1px solid #b7c1c8;border-radius:10px;padding:12px;box-shadow:0 8px 28px #0003;max-height:calc(100vh - 24px);overflow:auto}.head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-weight:600}button,select,input{font:inherit;color:#111;background:#f2f5f7;border:1px solid #a8b0b8;border-radius:5px;padding:4px 6px}button{cursor:pointer}textarea{display:block;width:100%;min-height:110px;resize:vertical;color:#111;background:white;font:14px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;padding:8px;border:1px solid #8a959e;border-radius:5px;white-space:pre-wrap}.typography{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}.typography label{display:flex;flex-direction:column;gap:3px}.typography input,.typography select{width:100%;min-height:28px}.message{margin-top:8px;line-height:1.4;color:#111}</style><div class="outline" hidden></div><section class="panel" hidden aria-label="AgentShelf 文字编辑"><div class="head"><span>编辑文字与样式</span><button type="button">完成</button></div><textarea aria-label="文字内容" spellcheck="true"></textarea><div class="typography" hidden><label>字体<select data-property="font"><option value="">原字体</option><option value="system">系统字体</option><option value="sansSerif">无衬线</option><option value="serif">衬线</option><option value="monospace">等宽</option></select></label><label>字号（px）<input data-property="fontSize" type="number" min="8" max="200" step="1" placeholder="原字号"></label><label>文字颜色<input data-property="color" type="color" value="#111111"></label><label>对齐<select data-property="alignment"><option value="">原对齐</option><option value="left">左对齐</option><option value="center">居中</option><option value="right">右对齐</option><option value="justify">两端对齐</option></select></label><label>粗细<select data-property="weight"><option value="">原粗细</option><option value="100">100</option><option value="200">200</option><option value="300">300</option><option value="400">400 正常</option><option value="500">500</option><option value="600">600</option><option value="700">700 粗体</option><option value="800">800</option><option value="900">900</option></select></label></div><div class="message" role="status"></div></section>`;
+    shadow.innerHTML = `<style>:host{all:initial;font:13px -apple-system,BlinkMacSystemFont,sans-serif;color:#111}*{box-sizing:border-box}input::placeholder{color:#111;opacity:1}[hidden]{display:none!important}.outline{position:fixed;border:2px solid #087ea4;border-radius:3px;pointer-events:none}.panel{position:fixed;pointer-events:auto;background:white;border:1px solid #b7c1c8;border-radius:10px;padding:12px;box-shadow:0 8px 28px #0003;max-height:calc(100vh - 24px);overflow:auto}.head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-weight:600}button,select,input{font:inherit;color:#111;background:#f2f5f7;border:1px solid #a8b0b8;border-radius:5px;padding:4px 6px}button{cursor:pointer}textarea{display:block;width:100%;min-height:110px;resize:vertical;color:#111;background:white;font:14px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;padding:8px;border:1px solid #8a959e;border-radius:5px;white-space:pre-wrap}.typography{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}.typography label{display:flex;flex-direction:column;gap:3px}.typography input,.typography select{width:100%;min-height:28px}.message{margin-top:8px;line-height:1.4;color:#111}</style><div class="outline" hidden></div><section class="panel" hidden aria-label="AgentShelf 文字编辑"><div class="head"><span>编辑文字与样式</span><button type="button">完成</button></div><textarea aria-label="文字内容" spellcheck="true"></textarea><div class="typography" hidden><label>字体<select data-property="font"><option value="">原字体</option><option value="system">系统字体</option><option value="sansSerif">无衬线</option><option value="serif">衬线</option><option value="monospace">等宽</option></select></label><label>字号（px）<input data-property="fontSize" type="number" min="8" max="200" step="1" placeholder="原字号"></label><label>文字颜色<input data-property="color" type="color" value="#111111"></label><label>对齐<select data-property="alignment"><option value="">原对齐</option><option value="left">左对齐</option><option value="center">居中</option><option value="right">右对齐</option><option value="justify">两端对齐</option></select></label><label>粗细<select data-property="weight"><option value="">原粗细</option><option value="100">100</option><option value="200">200</option><option value="300">300</option><option value="400">400 正常</option><option value="500">500</option><option value="600">600</option><option value="700">700 粗体</option><option value="800">800</option><option value="900">900</option></select></label></div><div class="message" role="status"></div></section>`;
     panel = shadow.querySelector('.panel'); textarea = shadow.querySelector('textarea'); outline = shadow.querySelector('.outline'); message = shadow.querySelector('.message'); typography = shadow.querySelector('.typography');
     imageTools = document.createElement('div'); imageTools.hidden = true;
     imageTools.innerHTML = '<button type="button">替换图片…</button><input type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" hidden>';
@@ -277,6 +285,7 @@
     document.documentElement.append(host);
     document.addEventListener('dblclick', handleDoubleClick, true);
     document.addEventListener('click', selectLegacyStyle, true);
+    document.addEventListener('click', selectLinkText, true);
     document.addEventListener('click', selectImage, true);
     document.addEventListener('pointerdown', outside, true);
     window.addEventListener('scroll', reposition, true); window.addEventListener('resize', reposition);
@@ -306,7 +315,7 @@
       close(); destroyed = true; runtime.destroy(); host?.remove();
       clearInterval(routeTimer); window.removeEventListener('hashchange', checkRoute); window.removeEventListener('popstate', checkRoute);
       pendingAssets.clear();
-      document.removeEventListener('dblclick', handleDoubleClick, true); document.removeEventListener('click', selectLegacyStyle, true); document.removeEventListener('click', selectImage, true); document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('dblclick', handleDoubleClick, true); document.removeEventListener('click', selectLegacyStyle, true); document.removeEventListener('click', selectLinkText, true); document.removeEventListener('click', selectImage, true); document.removeEventListener('pointerdown', outside, true);
       window.removeEventListener('scroll', reposition, true); window.removeEventListener('resize', reposition);
     }
   });

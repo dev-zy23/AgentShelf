@@ -5,17 +5,18 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">在原网页上改文字，把草稿交给 Agent。</p>
-<p align="center"><strong>0.1.6 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.1.7 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center">简体中文 · <a href="README.en.md">English</a></p>
 
 AgentShelf 是一个原生 Mac 网页文案编辑器。连接 GitHub 仓库分支，或打开本地网站文件夹，在网页中修改文字并保存草稿；随后自行核对并写回来源，或让 Agent 接手提交和发布。菜单栏与问答记录也保留在同一个应用中。当前界面为简体中文。
 
-**0.1.6 修订**：通用网页文字编辑，支持普通 HTML/JS/CSS 与已有构建产物；沿用同一套本地 / GitHub 草稿和 Agent 交接。文字修改采用独立设计文件与可发布运行时，不重写整个网页 DOM；现有 content.json 网站继续兼容。
+**0.1.7 修订**：网页文字浮动工具栏支持字体、字号、颜色、字重和对齐；样式与文字一起保存、撤销并写回项目。兼容模板原来的正文编辑方式继续保留。
 
 ## 功能
 
 - **在页面里编辑**：双击普通网页中的可见文字，或点击兼容模板的文字框编辑，保留原页面结构；可切换编辑和预览模式。
 - **两种来源**：GitHub 账号、可访问仓库与分支选择，以及本地项目根目录、`public`、`dist`、`build` 或 `out` 静态目录。
+- **文字样式**：浮动编辑栏可选系统、无衬线、衬线和等宽字体，调整 8–200px 字号、颜色、字重及对齐；作用于所选文字所在元素，支持撤销 / 重做。
 - **本机草稿**：自动保存、手动保存、修改前后对比和版本冲突检查；保存草稿与写回正式内容分开进行。
 - **网页全屏**：隐藏侧栏和应用工具栏，保留悬浮编辑、保存与退出操作。
 - **Agent CLI**：读取同一份草稿、核对来源和差异、提交文案并检查发布状态。
@@ -38,7 +39,8 @@ open outputs/AgentShelf.app
 | --- | --- |
 | `AgentShelf.app` | 原生图形应用，含 `Contents/Helpers/agentshelf` |
 | `agentshelf` | 独立 CLI，供终端、脚本与 Agent 调用 |
-| `AgentShelf-0.1.6-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
+| `AgentShelf_AgentShelfWebsite.bundle` | 独立 CLI 的网页资源；移动 CLI 时应一并保留 |
+| `AgentShelf-0.1.7-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
 
 本地构建产物采用 ad-hoc 签名；脚本不执行 Developer ID 签名或 Apple 公证。
 

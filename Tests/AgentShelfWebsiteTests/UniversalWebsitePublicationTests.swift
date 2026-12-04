@@ -98,7 +98,37 @@ final class UniversalWebsitePublicationTests: XCTestCase {
         XCTAssertEqual(receipt.writeBaseline, WebsiteWriteBaseline(snapshot: loaded))
         XCTAssertTrue(String(decoding: try XCTUnwrap(loaded.resources["nested/index.html"]), as: UTF8.self).contains("../agentshelf-runtime.js"))
         XCTAssertNotNil(loaded.resources["agentshelf-runtime.js"])
+        let bundledLicense = try XCTUnwrap(WebsitePreviewBuilder.resourceBundle.url(forResource: "AgentshelfRuntimeLicense", withExtension: "txt"))
+        let expectedLicense = try Data(contentsOf: bundledLicense)
+        XCTAssertEqual(loaded.resources[UniversalWebsitePublication.runtimeLicensePath], expectedLicense)
+        XCTAssertEqual(try Data(contentsOf: project.appendingPathComponent(UniversalWebsitePublication.runtimeLicensePath)), expectedLicense)
+        XCTAssertTrue(WebsitePreviewBuilder.isSafeResourcePath(UniversalWebsitePublication.runtimeLicensePath))
+        XCTAssertFalse(WebsitePreviewBuilder.isSafeResourcePath("private.txt"))
+        XCTAssertFalse(UniversalWebsitePublication.isBrowserResource("private.txt"))
+        XCTAssertFalse(UniversalWebsitePublication.isBrowserResource("nested/" + UniversalWebsitePublication.runtimeLicensePath))
         XCTAssertFalse(String(decoding: try XCTUnwrap(loaded.resources["index.html"]), as: UTF8.self).contains("unsafe-inline"))
+    }
+
+    func testRuntimeLicenseNeverOverwritesAnExistingDifferentFile() async throws {
+        let root = try directory(), project = root.appendingPathComponent("site")
+        try write(html, path: "index.html", root: project)
+        let existing = "This file belongs to the site owner.\n"
+        try write(existing, path: UniversalWebsitePublication.runtimeLicensePath, root: project)
+        try write("unrelated private text", path: "private.txt", root: project)
+        let source = LocalFolderWebsiteSource(directory: project, lockDirectory: root.appendingPathComponent("locks"))
+        let snapshot = try await source.load()
+        XCTAssertNotNil(snapshot.resources[UniversalWebsitePublication.runtimeLicensePath])
+        XCTAssertNil(snapshot.resources["private.txt"])
+        do {
+            _ = try await source.save(content: styled(snapshot.content), expectedRevision: snapshot.revision,
+                baseline: .init(snapshot: snapshot), message: "docs: edit heading")
+            XCTFail("An existing unrelated license must not be replaced")
+        } catch { XCTAssertEqual(error as? WebsiteSourceError, .changed) }
+        XCTAssertEqual(try String(contentsOf: project.appendingPathComponent(UniversalWebsitePublication.runtimeLicensePath), encoding: .utf8), existing)
+        XCTAssertEqual(try String(contentsOf: project.appendingPathComponent("index.html"), encoding: .utf8), html)
+        XCTAssertEqual(try String(contentsOf: project.appendingPathComponent("private.txt"), encoding: .utf8), "unrelated private text")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: project.appendingPathComponent("agentshelf-runtime.js").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: project.appendingPathComponent("agentshelf.design.json").path))
     }
 
     func testDirectSourceSaveProjectsUnusedImportedAssetsAndReceiptsMatchTheWrittenBytes() async throws {

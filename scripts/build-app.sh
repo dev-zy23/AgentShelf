@@ -64,6 +64,26 @@ for bundle in "${RESOURCE_BUNDLES[@]}"; do
   bundle_name="$(basename "$bundle")"
   ditto "$bundle" "$APP/Contents/Resources/$bundle_name"
 done
+WEBSITE_BUNDLE_NAME="AgentShelf_AgentShelfWebsite.bundle"
+WEBSITE_BUNDLE="$BIN/$WEBSITE_BUNDLE_NAME"
+if [[ ! -d "$WEBSITE_BUNDLE" ]]; then
+  echo "Missing website resource bundle: $WEBSITE_BUNDLE" >&2
+  exit 1
+fi
+for resource in WebsiteEditorBridge UniversalWebsiteRuntime UniversalWebsiteEditorBridge; do
+  if [[ ! -f "$WEBSITE_BUNDLE/$resource.js" && ! -f "$WEBSITE_BUNDLE/Contents/Resources/$resource.js" ]]; then
+    echo "Missing website runtime resource: $resource.js" >&2
+    exit 1
+  fi
+done
+if [[ ! -f "$WEBSITE_BUNDLE/AgentshelfRuntimeLicense.txt" && ! -f "$WEBSITE_BUNDLE/Contents/Resources/AgentshelfRuntimeLicense.txt" ]]; then
+  echo "Missing website runtime license: AgentshelfRuntimeLicense.txt" >&2
+  exit 1
+fi
+# The standalone CLI must travel with its website runtime bundle. A developer's
+# SwiftPM build directory is never a resource location for distributed helpers.
+rm -rf "$OUTPUT/$WEBSITE_BUNDLE_NAME"
+ditto "$WEBSITE_BUNDLE" "$OUTPUT/$WEBSITE_BUNDLE_NAME"
 echo "Packaged ${#RESOURCE_BUNDLES[@]} SwiftPM resource bundle(s)."
 
 ICONSET="$ROOT/work/AppIcon.iconset"

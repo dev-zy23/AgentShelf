@@ -9,7 +9,7 @@
   const clone = value => JSON.parse(JSON.stringify(value));
   const sameOrigin = (a, b) => a.protocol === b.protocol && a.host === b.host;
   const cssEscape = value => window.CSS?.escape ? CSS.escape(value) : value.replace(/[^a-zA-Z0-9_-]/g, character => '\\' + character.codePointAt(0).toString(16) + ' ');
-  const keyFor = anchor => JSON.stringify([anchor?.selector, anchor?.tag, anchor?.textNodeIndex ?? null]);
+  const keyFor = anchor => JSON.stringify([anchor?.selector, anchor?.tag, anchor?.textNodeIndex ?? null, anchor?.exact ?? null, anchor?.prefix ?? null, anchor?.suffix ?? null]);
   function routePath(value) {
     let path = String(value || '/');
     if (!path.startsWith('/')) path = '/' + path;
@@ -109,8 +109,8 @@
       for (const effect of effects.reverse()) {
         if (effect.kind === 'text') { if (effect.node.nodeValue === effect.value) effect.node.nodeValue = effect.original; }
         else if (effect.kind === 'style') {
-          if (effect.node.style.getPropertyValue(effect.property) === effect.value) {
-            if (effect.original) effect.node.style.setProperty(effect.property, effect.original, effect.priority);
+          if (effect.node.style.getPropertyValue(effect.property) === effect.value && effect.node.style.getPropertyPriority(effect.property) === effect.appliedPriority) {
+            if (effect.original) writeStyle(effect.node, effect.property, effect.original, effect.originalPriority, true);
             else effect.node.style.removeProperty(effect.property);
           }
         } else if (effect.kind === 'attribute') {
@@ -121,10 +121,20 @@
       }
       effects = [];
     }
-    function setStyle(node, property, value) {
-      const original = node.style.getPropertyValue(property), priority = node.style.getPropertyPriority(property);
-      node.style.setProperty(property, value);
-      effects.push({ kind: 'style', node, property, original, priority, value: node.style.getPropertyValue(property) });
+    function writeStyle(node, property, value, priority, restoring = false) {
+      // WebKit may merge a same-value priority restoration. Settle the removed
+      // declaration before restoring a different priority, without forcing a
+      // computed-style read for effects whose priority stays the same.
+      if (node.style.getPropertyPriority(property) !== priority) {
+        node.style.removeProperty(property);
+        if (restoring) getComputedStyle(node).getPropertyValue(property);
+      }
+      node.style.setProperty(property, value, priority);
+    }
+    function setStyle(node, property, value, priority = '') {
+      const original = node.style.getPropertyValue(property), originalPriority = node.style.getPropertyPriority(property);
+      writeStyle(node, property, value, priority);
+      effects.push({ kind: 'style', node, property, original, originalPriority, appliedPriority: node.style.getPropertyPriority(property), value: node.style.getPropertyValue(property) });
     }
     function setAttribute(node, name, value) {
       const original = node.getAttribute(name); node.setAttribute(name, value);
@@ -132,11 +142,13 @@
     }
     function applyStyle(node, style) {
       if (!style || typeof style !== 'object') return;
-      if (fonts[style.font]) setStyle(node, 'font-family', fonts[style.font]);
-      if (Number.isFinite(style.fontSize) && style.fontSize >= 8 && style.fontSize <= 200) setStyle(node, 'font-size', style.fontSize + 'px');
-      if (/^#[\da-f]{6}([\da-f]{2})?$/i.test(style.color || '')) setStyle(node, 'color', style.color);
-      if (['left', 'center', 'right', 'justify'].includes(style.alignment)) setStyle(node, 'text-align', style.alignment);
-      if (Number.isInteger(style.weight) && style.weight >= 100 && style.weight <= 900 && style.weight % 100 === 0) setStyle(node, 'font-weight', String(style.weight));
+      // Only the validated typography properties receive an important override.
+      // Positioning and image-layout effects retain their ordinary priority.
+      if (fonts[style.font]) setStyle(node, 'font-family', fonts[style.font], 'important');
+      if (Number.isFinite(style.fontSize) && style.fontSize >= 8 && style.fontSize <= 200) setStyle(node, 'font-size', style.fontSize + 'px', 'important');
+      if (/^#[\da-f]{6}([\da-f]{2})?$/i.test(style.color || '')) setStyle(node, 'color', style.color, 'important');
+      if (['left', 'center', 'right', 'justify'].includes(style.alignment)) setStyle(node, 'text-align', style.alignment, 'important');
+      if (Number.isInteger(style.weight) && style.weight >= 100 && style.weight <= 900 && style.weight % 100 === 0) setStyle(node, 'font-weight', String(style.weight), 'important');
     }
     function activePosition(position) {
       return position && position.coordinateSpace === 'relative' && (position.breakpoint === 'base' || (position.breakpoint === 'compact' && matchMedia('(max-width: 640px)').matches));
@@ -161,7 +173,7 @@
       if (locationMatches && !documentChanged && conflicts.length === 0 && effects.every(effect => {
         if (!effect.node.isConnected) return false;
         if (effect.kind === 'text') return effect.node.nodeValue === effect.value;
-        if (effect.kind === 'style') return effect.node.style.getPropertyValue(effect.property) === effect.value;
+        if (effect.kind === 'style') return effect.node.style.getPropertyValue(effect.property) === effect.value && effect.node.style.getPropertyPriority(effect.property) === effect.appliedPriority;
         if (effect.kind === 'attribute') return effect.node.getAttribute(effect.name) === effect.value;
         return true;
       }) && targets.every(target => {
@@ -182,7 +194,7 @@
           if (patch.text !== undefined) {
             if (target.node.nodeType !== Node.TEXT_NODE || typeof patch.text !== 'string') { conflicts.push({ id: patch.id, reason: 'unsupported' }); continue; }
             const original = target.node.nodeValue; target.node.nodeValue = patch.text;
-            effects.push({ kind: 'text', node: target.node, original, value: patch.text });
+            effects.push({ kind: 'text', node: target.node, original, value: patch.text, anchor: clone(patch.anchor) });
           }
           applyStyle(target.element, patch.style);
           if (patch.imageAsset !== undefined) {
@@ -233,7 +245,11 @@
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
         if (!node.nodeValue.trim() || !visible(node)) continue;
         const range = document.createRange(); range.selectNodeContents(node); const rect = range.getBoundingClientRect();
-        result.push({ node, anchor: anchorFor(node), value: node.nodeValue, rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } });
+        // Return the source identity for our own still-applied value. A dynamic
+        // renderer that reuses this Text node for another value gets a new exact
+        // identity instead; selecting it must never overwrite the prior item.
+        const effect = effects.find(effect => effect.kind === 'text' && effect.node === node && effect.value === node.nodeValue);
+        result.push({ node, anchor: effect ? clone(effect.anchor) : anchorFor(node), value: node.nodeValue, rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } });
       }
       return result;
     }
