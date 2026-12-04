@@ -689,6 +689,196 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
         XCTAssertTrue(preview.harness.messages.isEmpty)
     }
 
+    private let positioningHTML = #"""
+    <!doctype html><html><head><meta charset="utf-8"><style>
+    body{margin:0;padding:20px;font:16px sans-serif}#canvas{box-sizing:border-box;border:2px solid #123;padding:20px;height:360px;position:relative}
+    #heading{margin:0 0 20px;font-size:28px;line-height:40px;min-height:40px}#sibling{margin:0;height:24px}
+    </style></head><body><section id="canvas"><h1 id="heading">短标题</h1><p id="sibling">后续内容保持原流</p></section></body></html>
+    """#
+
+    func testFullWidthHeadingFirstPointerMoveShrinksToInkPreservesFlowAndUsesOneUndo() async throws {
+        let session = try await load(html: positioningHTML, manifest: manifest(), captureEditorControls: true, positioning: true)
+        defer { session.close() }
+        try await selectPositioning("#heading", session: session)
+        let before = try await positionLayout(session)
+        let click = try await pointerStart(".move-handle", session: session)
+        try await pointerMove(click, dx: 0, dy: 0, phase: "pointerup", session: session)
+        let clickEdits = try await collect(session)
+        XCTAssertTrue(clickEdits.isEmpty, "A click on the move handle must not shrink or save the heading")
+        let returned = try await pointerStart(".move-handle", session: session)
+        try await pointerMove(returned, dx: 8, dy: 0, phase: "pointermove", session: session)
+        try await pointerMove(returned, dx: 0, dy: 0, phase: "pointerup", session: session)
+        let returnedEdits = try await collect(session)
+        XCTAssertTrue(returnedEdits.isEmpty, "Dragging back to the starting point must remain a no-op")
+        XCTAssertFalse(session.harness.messages.contains { $0["id"] as? String == "/__universal/document" })
+        let start = try await pointerStart(".move-handle", session: session)
+        try await pointerMove(start, dx: 70, dy: 35, phase: "pointermove", session: session)
+        let preview = try await positionLayout(session)
+        XCTAssertEqual(preview["top"]! - before["top"]!, 35, accuracy: 1)
+        XCTAssertEqual(preview["left"]! - before["left"]!, 70, accuracy: 1)
+        XCTAssertLessThan(preview["width"]!, before["width"]! / 2, "A normal auto-width h1 must visibly move on its first drag")
+        XCTAssertEqual(preview["height"]!, before["height"]!, accuracy: 1, "Ink shrink must not add another line")
+        XCTAssertEqual(preview["siblingTop"]!, before["siblingTop"]!, accuracy: 1)
+        XCTAssertEqual(preview["containerHeight"]!, before["containerHeight"]!, accuracy: 1)
+        XCTAssertFalse(session.harness.messages.contains { $0["id"] as? String == "/__universal/document" }, "Pointer move is a preview, not another saved history step")
+        try await pointerMove(start, dx: 70, dy: 35, phase: "pointerup", session: session)
+        XCTAssertEqual(session.harness.messages.filter { $0["id"] as? String == "/__universal/document" }.count, 1)
+        let edits = try await collect(session), content = try XCTUnwrap(edits.first?["value"] as? String)
+        let document = try UniversalWebsiteDocument(content: content)
+        XCTAssertEqual(document.manifest.patches.count, 1)
+        XCTAssertNil(document.manifest.patches.first?.text)
+        XCTAssertNotNil(document.manifest.patches.first?.position?.width)
+        _ = try await session.client("const root=window.fixtureEditorRoots[0];root.querySelector('[data-history=undo]').click();return true;")
+        let restored = try await positionLayout(session)
+        XCTAssertEqual(restored["left"]!, before["left"]!, accuracy: 1)
+        XCTAssertEqual(restored["top"]!, before["top"]!, accuracy: 1)
+        XCTAssertEqual(restored["width"]!, before["width"]!, accuracy: 1)
+        let clean = try await collect(session)
+        XCTAssertTrue(clean.isEmpty)
+        _ = try await session.client("const root=window.fixtureEditorRoots[0];root.querySelector('[data-history=redo]').click();return true;")
+        let moved = try await positionLayout(session)
+        let cancelledStart = try await pointerStart(".move-handle", session: session)
+        try await pointerMove(cancelledStart, dx: 25, dy: 20, phase: "pointermove", session: session)
+        _ = try await session.client("return window.fixtureEditorRoots[0].querySelector('.move-handle').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,composed:true,cancelable:true}));")
+        let cancelled = try await positionLayout(session)
+        XCTAssertEqual(cancelled["left"]!, moved["left"]!, accuracy: 1)
+        XCTAssertEqual(cancelled["top"]!, moved["top"]!, accuracy: 1)
+        _ = try await session.client("window.fixtureEditorRoots[0].querySelector('[data-history=undo]').click();return true;")
+        let finalEdits = try await collect(session)
+        XCTAssertTrue(finalEdits.isEmpty, "Cancelling a gesture must not add another undo step")
+        assertEqual(try await session.page("return document.querySelector('#heading').textContent;") as? String, "短标题")
+    }
+
+    func testCollectCommitsLatestPointerPreviewOnceWithoutWaitingForMouseUp() async throws {
+        let session = try await load(html: positioningHTML, manifest: manifest(), captureEditorControls: true, positioning: true)
+        defer { session.close() }
+        try await selectPositioning("#heading", session: session)
+        let start = try await pointerStart(".move-handle", session: session)
+        try await pointerMove(start, dx: 45, dy: 25, phase: "pointermove", session: session)
+        let result = try await session.client("return window.__agentShelfUniversalEditor.collect(true);") as? [[String: Any]]
+        let document = try UniversalWebsiteDocument(content: try XCTUnwrap(result?.first?["value"] as? String))
+        XCTAssertNotNil(document.manifest.patches.first?.position)
+        let count = session.harness.messages.filter { $0["id"] as? String == "/__universal/document" }.count
+        XCTAssertEqual(count, 1)
+        try await pointerMove(start, dx: 45, dy: 25, phase: "pointerup", session: session)
+        XCTAssertEqual(session.harness.messages.filter { $0["id"] as? String == "/__universal/document" }.count, count)
+    }
+
+    func testWidthControlAndHandlePreservePixelTopWhenLongTextReflowsAnAutoHeightContainer() async throws {
+        let text = String(repeating: "长段落宽度改变后仍保持原来的顶部位置。", count: 18)
+        let html = """
+        <!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:20px;font:16px sans-serif}#canvas{border:2px solid;padding:20px}#paragraph{margin:0;line-height:24px}#tail{height:24px;margin-top:20px}</style></head>
+        <body><section id="canvas"><p id="paragraph">\(text)</p><div id="tail">后续内容</div></section></body></html>
+        """
+        let session = try await load(html: html, manifest: manifest(), captureEditorControls: true, positioning: true)
+        defer { session.close() }
+        try await selectPositioning("#paragraph", session: session)
+        let before = try await positionLayout(session, selector: "#paragraph", sibling: "#tail")
+        _ = try await session.client("const control=window.fixtureEditorRoots[0].querySelector('[data-position-width]');control.value='45';control.dispatchEvent(new Event('change',{bubbles:true,composed:true}));return true;")
+        let resized = try await positionLayout(session, selector: "#paragraph", sibling: "#tail")
+        XCTAssertEqual(resized["top"]!, before["top"]!, accuracy: 1)
+        XCTAssertEqual(resized["left"]!, before["left"]!, accuracy: 1)
+        XCTAssertGreaterThan(resized["height"]!, before["height"]!)
+        XCTAssertGreaterThan(resized["containerHeight"]!, before["containerHeight"]!)
+        _ = try await session.client("window.fixtureEditorRoots[0].querySelector('[data-history=undo]').click();return true;")
+        let start = try await pointerStart(".width-handle", session: session)
+        try await pointerMove(start, dx: -250, dy: 0, phase: "pointermove", session: session)
+        try await pointerMove(start, dx: -250, dy: 0, phase: "pointerup", session: session)
+        let dragged = try await positionLayout(session, selector: "#paragraph", sibling: "#tail")
+        XCTAssertEqual(dragged["top"]!, before["top"]!, accuracy: 1)
+        XCTAssertEqual(dragged["left"]!, before["left"]!, accuracy: 1)
+        XCTAssertGreaterThan(dragged["height"]!, before["height"]!)
+        assertEqual(try await session.page("return document.querySelector('#paragraph').textContent;") as? String, text)
+    }
+
+    func testAsynchronousImageReflowRecomputesRelativePositionAndOverlayWithoutObserverLoop() async throws {
+        let image = try imageFixture(width: 2, height: 240)
+        let html = positioningHTML.replacingOccurrences(of: "height:360px;", with: "").replacingOccurrences(of: "</section>", with: "<img id=\"late-image\" style=\"display:block\"></section>")
+        let session = try await load(html: html, manifest: manifest(), captureEditorControls: true, positioning: true)
+        defer { session.close() }
+        try await selectPositioning("#heading", session: session)
+        assertEqual(try await session.client("return window.__agentShelfUniversalEditor.positionSelection({x:.1,y:.25,width:.4});") as? Bool, true)
+        let before = try await positionLayout(session)
+        _ = try await session.page("window.positionStyleWrites=0;new MutationObserver(records=>window.positionStyleWrites+=records.length).observe(document.querySelector('#heading'),{attributes:true,attributeFilter:['style']});setTimeout(()=>document.querySelector('#late-image').src=dataURL,20);return true;", arguments: ["dataURL": image.dataURL])
+        try await eventually { try await session.page("return document.querySelector('#late-image').complete&&document.querySelector('#late-image').naturalHeight===240;") as? Bool == true }
+        try await eventually {
+            let layout = try await self.positionLayout(session)
+            return layout["containerHeight"]! > before["containerHeight"]! + 200 && abs((layout["top"]! - layout["frameTop"]!) / layout["frameHeight"]! - 0.25) < 0.01
+        }
+        try await eventually {
+            try await session.client("const root=window.fixtureEditorRoots[0],box=document.querySelector('#heading').getBoundingClientRect(),outline=root.querySelector('.outline');return Math.abs(parseFloat(outline.style.top)-(box.top-3))<1;") as? Bool == true
+        }
+        let first = try await session.page("await new Promise(resolve=>setTimeout(resolve,100));return window.positionStyleWrites;") as? Int
+        let second = try await session.page("await new Promise(resolve=>setTimeout(resolve,120));return window.positionStyleWrites;") as? Int
+        XCTAssertEqual(first, second, "Container observation and overlay geometry reads must settle without a style/resize feedback loop")
+        XCTAssertEqual(session.harness.messages.filter { $0["id"] as? String == "/__universal/document" }.count, 1, "Layout-derived translation must not create another draft edit")
+    }
+
+    func testPositioningPreservesRelativeAbsoluteAndOriginalTransformAndRejectsUnsafeSourceLayouts() async throws {
+        for style in ["position:relative;left:8px;top:4px;transform:translateX(5px)", "position:absolute;left:30px;top:20px"] {
+            let html = positioningHTML.replacingOccurrences(of: "id=\"heading\"", with: "id=\"heading\" style=\"" + style + "\"")
+            let session = try await load(html: html, manifest: manifest(), positioning: true)
+            defer { session.close() }
+            _ = try await session.client("const editor=window.__agentShelfUniversalEditor;return editor.select(editor.discover().find(item=>item.anchor.selector==='#heading').anchor);")
+            let accepted = try await session.client("return window.__agentShelfUniversalEditor.positionSelection({x:.2,y:.3,width:.4});")
+            XCTAssertEqual(accepted as? Bool, true)
+            let retained = try await session.page("const node=document.querySelector('#heading');return {position:node.style.position,left:node.style.left,top:node.style.top,transform:node.style.transform,parent:node.parentElement.id};") as? [String: String]
+            XCTAssertEqual(retained?["position"], style.contains("absolute") ? "absolute" : "relative")
+            XCTAssertEqual(retained?["left"], style.contains("absolute") ? "30px" : "8px")
+            XCTAssertEqual(retained?["top"], style.contains("absolute") ? "20px" : "4px")
+            XCTAssertEqual(retained?["parent"], "canvas")
+            if !style.contains("absolute") { XCTAssertEqual(retained?["transform"], "translateX(5px)") }
+        }
+        for style in ["translate:10px 5px", "position:fixed", "position:sticky", "transform:rotate(4deg)", "transform:skewX(4deg)", "transform:rotateY(12deg)"] {
+            let target = style.hasPrefix("transform") ? "canvas" : "heading"
+            let html = positioningHTML.replacingOccurrences(of: "id=\"" + target + "\"", with: "id=\"" + target + "\" style=\"" + style + "\"")
+            let session = try await load(html: html, manifest: manifest(), positioning: true)
+            defer { session.close() }
+            let state = try await session.client("const editor=window.__agentShelfUniversalEditor;editor.select(editor.discover().find(item=>item.anchor.selector==='#heading').anchor);return editor.positionState();") as? [String: Any]
+            XCTAssertEqual(state?["supported"] as? Bool, false, style)
+            assertEqual(try await session.client("return window.__agentShelfUniversalEditor.positionSelection({x:.2,y:.3,width:.4});") as? Bool, false)
+            let edits = try await collect(session)
+            XCTAssertTrue(edits.isEmpty)
+        }
+    }
+
+    func testCompactFallbackAndExplicitOverrideAreIndependentOfManifestArrayOrderAndColdLoad() async throws {
+        let session = try await load(html: positioningHTML, manifest: manifest(), positioning: true)
+        defer { session.close() }
+        _ = try await session.client("const editor=window.__agentShelfUniversalEditor;editor.select(editor.discover().find(item=>item.anchor.selector==='#heading').anchor);return editor.positionSelection({x:.15,y:.2,width:.4,breakpoint:'base'});")
+        session.view.setFrameSize(NSSize(width: 375, height: 640))
+        try await eventually { try await session.page("return innerWidth;") as? Int == 375 }
+        try await eventually { try await session.page("return document.querySelector('#heading').style.translate;") as? String == "" }
+        assertEqual(try await session.page("return document.querySelector('#heading').style.width;") as? String, "")
+        assertEqual(try await session.client("return window.__agentShelfUniversalEditor.positionSelection({x:.1,y:.3,width:.5,breakpoint:'compact'});") as? Bool, true)
+        let result = try await session.client("return window.__agentShelfUniversalEditor.collect(true);") as? [[String: Any]]
+        let content = try XCTUnwrap(result?.first?["value"] as? String)
+        var doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any])
+        doc["patches"] = Array((doc["patches"] as? [[String: Any]] ?? []).reversed())
+        let html = positioningHTML.replacingOccurrences(of: "</head>", with: "<script defer src=\"agentshelf-runtime.js\"></script></head>")
+        let reopened = try await load(html: html, manifest: doc, production: true, extra: ["agentshelf.design.json": try JSONSerialization.data(withJSONObject: doc), "agentshelf-runtime.js": Data(try source("UniversalWebsiteRuntime.js").utf8)])
+        defer { reopened.close() }
+        try await eventually { let layout = try await self.positionLayout(reopened); return abs((layout["left"]! - layout["frameLeft"]!) / layout["frameWidth"]! - 0.15) < 0.01 }
+        reopened.view.setFrameSize(NSSize(width: 375, height: 640))
+        try await eventually { let layout = try await self.positionLayout(reopened); return abs((layout["left"]! - layout["frameLeft"]!) / layout["frameWidth"]! - 0.1) < 0.01 && abs(layout["width"]! / layout["frameWidth"]! - 0.5) < 0.01 }
+    }
+
+    private func selectPositioning(_ selector: String, session: Session) async throws {
+        let result = try await session.client("const editor=window.__agentShelfUniversalEditor,item=editor.discover().find(item=>item.anchor.selector===selector);if(!item||!editor.select(item.anchor))return false;const root=window.fixtureEditorRoots[0];root.querySelector('[data-position-toggle]').click();return !root.querySelector('.move-handle').hidden;", arguments: ["selector": selector])
+        XCTAssertEqual(result as? Bool, true)
+    }
+    private func pointerStart(_ selector: String, session: Session) async throws -> [String: Double] {
+        let value = try await session.client("const handle=window.fixtureEditorRoots[0].querySelector(selector),rect=handle.getBoundingClientRect(),x=rect.left+rect.width/2,y=rect.top+rect.height/2;handle.dispatchEvent(new PointerEvent('pointerdown',{pointerId:41,button:0,clientX:x,clientY:y,bubbles:true,composed:true,cancelable:true}));return {x,y};", arguments: ["selector": selector])
+        return try XCTUnwrap(value as? [String: Double])
+    }
+    private func pointerMove(_ start: [String: Double], dx: Double, dy: Double, phase: String, session: Session) async throws {
+        _ = try await session.client("return document.dispatchEvent(new PointerEvent(phase,{pointerId:41,button:0,clientX:x+dx,clientY:y+dy,bubbles:true,cancelable:true}));", arguments: ["phase": phase, "x": start["x"]!, "y": start["y"]!, "dx": dx, "dy": dy])
+    }
+    private func positionLayout(_ session: Session, selector: String = "#heading", sibling: String = "#sibling") async throws -> [String: Double] {
+        let result = try await session.page("const node=document.querySelector(selector),container=document.querySelector('#canvas'),box=node.getBoundingClientRect(),parent=container.getBoundingClientRect();return {left:box.left,top:box.top,width:box.width,height:box.height,siblingTop:document.querySelector(sibling).getBoundingClientRect().top,containerHeight:parent.height,frameLeft:parent.left+container.clientLeft,frameTop:parent.top+container.clientTop,frameWidth:container.clientWidth,frameHeight:container.clientHeight};", arguments: ["selector": selector, "sibling": sibling])
+        return try XCTUnwrap(result as? [String: Double])
+    }
+
     private func historyControlState(_ session: Session) async throws -> [String: Any] {
         let result = try await session.client("const root=window.fixtureEditorRoots.find(root=>root.host.hasAttribute('data-agentshelf-editor-ui'));return {undoDisabled:root.querySelector('[data-history=undo]').disabled,redoDisabled:root.querySelector('[data-history=redo]').disabled,message:root.querySelector('.message').textContent};")
         return try XCTUnwrap(result as? [String: Any])
@@ -772,7 +962,7 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
     }
     private func load(html: String, manifest: [String: Any], editing: Bool = true, production: Bool = false,
                       typography: Bool = false, legacyAlias: Bool = false, images: Bool = false,
-                      entry: String = "index.html", extra: [String: Data] = [:], pagePath: String = "/", initialPath: String? = nil, maximumAssetBytes: Int = 5 * 1024 * 1024, assetRootPath: String = "./", captureEditorControls: Bool = false) async throws -> Session {
+                      entry: String = "index.html", extra: [String: Data] = [:], pagePath: String = "/", initialPath: String? = nil, maximumAssetBytes: Int = 5 * 1024 * 1024, assetRootPath: String = "./", captureEditorControls: Bool = false, positioning: Bool = false) async throws -> Session {
         let loaded = expectation(description: "Independent universal fixture loaded")
         var resources = extra; resources[entry] = Data(html.utf8)
         let url = URL(string: "universal-fixture://preview/" + (initialPath ?? entry))!
@@ -789,7 +979,7 @@ final class UniversalWebsiteRuntimeTests: XCTestCase {
                 // changing shadow mode or exposing any production test API.
                 configuration.userContentController.addUserScript(WKUserScript(source: "window.fixtureEditorRoots=[];const fixtureAttachShadow=Element.prototype.attachShadow;Element.prototype.attachShadow=function(options){const root=fixtureAttachShadow.call(this,options);window.fixtureEditorRoots.push(root);return root;};", injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
             }
-            let data = try JSONSerialization.data(withJSONObject: ["nonce": nonce, "pagePath": pagePath, "document": manifest, "editing": editing, "routeMode": legacyAlias ? "declared" : "location", "maximumAssetBytes": maximumAssetBytes, "assetRootPath": assetRootPath, "capabilities": ["text": true, "typography": typography, "images": images]], options: [.sortedKeys])
+            let data = try JSONSerialization.data(withJSONObject: ["nonce": nonce, "pagePath": pagePath, "document": manifest, "editing": editing, "routeMode": legacyAlias ? "declared" : "location", "maximumAssetBytes": maximumAssetBytes, "assetRootPath": assetRootPath, "capabilities": ["text": true, "typography": typography, "images": images, "positioning": positioning]], options: [.sortedKeys])
             let config = String(decoding: data, as: UTF8.self)
             let bridge = try source("UniversalWebsiteEditorBridge.js").replacingOccurrences(of: "__AGENTSHELF_UNIVERSAL_CONFIG__", with: config)
             let legacy = legacyAlias ? "Object.defineProperty(window,'__agentShelfEditor',{value:Object.freeze({collect(){return [{id:'/legacy/original',value:'old',nonce:'fixture'}];}}),configurable:false});\n" : ""

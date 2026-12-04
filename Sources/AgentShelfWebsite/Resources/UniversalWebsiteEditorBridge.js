@@ -9,6 +9,7 @@
   const canText = editing && config.capabilities?.text !== false;
   const canTypography = editing && config.capabilities?.typography === true;
   const canImages = editing && config.capabilities?.images === true;
+  const canPositioning = editing && config.capabilities?.positioning === true;
   const maximumBytes = config.maximumTextBytes || 1024 * 1024;
   const encode = value => new TextEncoder().encode(value).length;
   const serialise = () => JSON.stringify(manifest);
@@ -16,6 +17,7 @@
   const assetRegistry = new Map(manifest.assets.map(asset => [asset.id, asset]));
   const pendingAssets = new Map();
   let active = null, panel = null, textarea = null, outline = null, message = null, host = null, typography = null, imageTools = null, imageInput = null, undoButton = null, redoButton = null;
+  let positionTools = null, positionToggle = null, positionWidth = null, positionHint = null, moveHandle = null, widthHandle = null, positionMode = false, gesture = null, layoutTimer = null;
   let lastPosted = serialise(), lastHistoryKey = '', lastHistoryTime = 0, destroyed = false;
   let baseline = serialise();
   const assetBaseURL = config.assetBaseURL || new URL(config.assetRootPath || './', document.baseURI).href;
@@ -26,7 +28,14 @@
     lastUnresolvedCount = count;
     window.webkit?.messageHandlers?.agentShelfEditor?.postMessage({ nonce: config.nonce, kind: 'universalStatus', count });
   }
-  const runtime = shared.create({ document: manifest, pagePath: config.pagePath, assetBaseURL, routeMode: config.routeMode, onStatus: reportStatus });
+  function layoutChanged() {
+    if (!canPositioning || destroyed || layoutTimer !== null) return;
+    layoutTimer = setTimeout(() => {
+      layoutTimer = null; if (destroyed || !active) return;
+      if (gesture?.mode === 'move') cancelGesture(); else reposition();
+    }, 0);
+  }
+  const runtime = shared.create({ document: manifest, pagePath: config.pagePath, assetBaseURL, routeMode: config.routeMode, onStatus: reportStatus, onLayout: layoutChanged });
   let routePaused = false, reportedRoute = null;
   function checkRoute() {
     if (destroyed) return false;
@@ -34,6 +43,7 @@
     const path = shared.pageForLocation(assetBaseURL, manifest);
     if (!routePaused && path === shared.routePath(config.pagePath)) return true;
     routePaused = true;
+    cancelGesture(false, false);
     syncHistoryControls();
     // Keep already-posted old-page edits; do not read a newly rendered DOM into
     // the old page's selection. Native validates/remounts the new route.
@@ -111,12 +121,14 @@
     if (!budgetAllowsChange(previous)) { textarea.value = currentValue(); return; }
     message.textContent = '文字修改已保留在草稿'; runtime.setDocument(manifest); post(); reposition();
   }
-  function close() { if (active) input(); active = null; if (panel) panel.hidden = true; if (outline) outline.hidden = true; }
+  function close() { if (gesture) finishGesture(true); if (active) input(); active = null; positionMode = false; if (panel) panel.hidden = true; if (outline) outline.hidden = true; if (moveHandle) moveHandle.hidden = true; if (widthHandle) widthHandle.hidden = true; }
   function reposition() {
     if (!active || !panel) return;
     // The selected node may have been replaced by a framework render. Keep the
     // textarea and draft alive; never serialize unrelated replacement content.
-    const node = active.node;
+    const info = canPositioning ? positionInfo() : null;
+    if (!active) return;
+    const node = positionMode && info?.supported ? info.element : active.node;
     if (!node.isConnected) { outline.hidden = true; return; }
     let rect;
     if (node.nodeType === Node.ELEMENT_NODE) rect = node.getBoundingClientRect();
@@ -125,7 +137,148 @@
     const width = Math.min(400, Math.max(260, innerWidth - 24));
     const top = Math.max(12, Math.min(rect.bottom + 10, innerHeight - 240));
     Object.assign(panel.style, { width: width + 'px', left: Math.max(12, Math.min(rect.left, innerWidth - width - 12)) + 'px', top: top + 'px' });
+    if (positionTools) {
+      positionTools.hidden = !canPositioning;
+      positionToggle.disabled = !info?.supported;
+      positionToggle.textContent = positionMode ? '结束移动' : '移动/调整宽度';
+      positionWidth.disabled = !info?.supported;
+      if (info?.supported) { positionWidth.value = String(Math.round(info.width * 100)); positionWidth.max = String(Math.max(1, Math.floor((1 - info.x) * 100))); }
+      positionHint.textContent = info?.supported ? ((info.breakpoint === 'compact' ? '紧凑布局' : '宽屏布局') + ' · 移动整个选中块') : (info?.reason || '请先选择可移动内容');
+      moveHandle.hidden = widthHandle.hidden = !positionMode || !info?.supported;
+      if (positionMode && info?.supported) {
+        Object.assign(moveHandle.style, { left: Math.max(2, rect.left) + 'px', top: Math.max(2, rect.top - 29) + 'px' });
+        Object.assign(widthHandle.style, { left: rect.right - 7 + 'px', top: rect.top + rect.height / 2 - 12 + 'px' });
+      }
+    }
   }
+  function positionInfo() {
+    if (!canPositioning || !active || !checkRoute()) return { supported: false, reason: '请先选择一段独立文字或图片' };
+    if (gesture) return { ...(gesture.pendingInfo || gesture.info), ...(gesture.pending?.values || {}), box: gesture.info.element.getBoundingClientRect() };
+    const info = runtime.positionInfo(active.node, active.anchor);
+    if (info.supported) return info;
+    const reasons = { 'unsupported-position': '固定或吸附的内容暂不支持移动', 'source-translate': '此内容已有独立位移，暂不支持移动', 'unsupported-transform': '此区域存在旋转或立体变换，暂不支持移动', 'invalid-container': '找不到可用的内容区域', 'empty-box': '内容区域太小，无法移动', 'unsupported-element': '请选择一段独立文字或图片' };
+    return { ...info, reason: reasons[info.reason] || '此内容暂不支持移动' };
+  }
+  function positionState() {
+    const info = positionInfo();
+    if (!info.supported) return { supported: false, reason: info.reason || '此内容暂不支持移动' };
+    return { supported: true, anchor: info.anchor, container: info.containerAnchor, x: info.x, y: info.y, width: info.width, height: info.height, breakpoint: info.breakpoint,
+      ...(Number.isFinite(info.suggestedWidth) ? { suggestedWidth: info.suggestedWidth } : {}) };
+  }
+  function positionPatch(document, anchor, breakpoint) {
+    return document.patches.find(patch => shared.routePath(patch.pagePath) === shared.routePath(config.pagePath) && patchKey(patch.anchor) === patchKey(anchor) && patch.position?.breakpoint === breakpoint);
+  }
+  function positionCandidate(values, info, id) {
+    if (!info.supported || !values || typeof values !== 'object' || Object.keys(values).some(key => !['x', 'y', 'width', 'breakpoint'].includes(key))) return null;
+    const breakpoint = values.breakpoint || info.breakpoint;
+    if (breakpoint !== info.breakpoint || ![values.x, values.y].every(value => Number.isFinite(value) && value >= 0 && value <= 1)) return null;
+    const old = positionPatch(manifest, info.anchor, breakpoint);
+    let width = values.width ?? old?.position.width;
+    if (width === undefined && Math.abs(values.x - info.x) * info.frame.width >= 2 && Number.isFinite(info.suggestedWidth) && info.suggestedWidth < info.width) width = info.suggestedWidth;
+    if (width !== undefined && (!Number.isFinite(width) || width <= 0 || width > 1 || values.x + width > 1 + 1e-9)) return null;
+    if (values.x + (width ?? info.width) > 1 + 1e-9 || values.y + info.height > 1 + 1e-9) return null;
+    const document = JSON.parse(serialise());
+    let patch = positionPatch(document, info.anchor, breakpoint);
+    if (!patch) patch = document.patches.find(patch => shared.routePath(patch.pagePath) === shared.routePath(config.pagePath) && patchKey(patch.anchor) === patchKey(info.anchor) && !patch.position);
+    if (!patch) { patch = { id: id || uuid(), pagePath: config.pagePath, anchor: JSON.parse(JSON.stringify(info.anchor)) }; document.patches.push(patch); }
+    patch.position = { container: JSON.parse(JSON.stringify(info.containerAnchor)), x: values.x, y: values.y, coordinateSpace: 'relative', breakpoint, ...(width !== undefined ? { width } : {}) };
+    return { document, values: { x: values.x, y: values.y, breakpoint, ...(width !== undefined ? { width } : {}) }, id: patch.id };
+  }
+  function commitPosition(values, info, id) {
+    const candidate = positionCandidate(values, info, id);
+    if (!candidate) { if (message) message.textContent = '位置或宽度超出当前内容区域，请先缩窄内容后移动'; return false; }
+    if (JSON.stringify(candidate.document) !== serialise()) {
+      const saved = checkpointState(); lastHistoryKey = ''; checkpoint('position:' + patchKey(info.anchor));
+      manifest = candidate.document;
+      if (!budgetAllowsChange(saved)) { runtime.setDocument(manifest); return false; }
+      runtime.setDocument(manifest); post();
+    }
+    positionMode = true; message.textContent = '位置和宽度修改已保留在草稿'; reposition(); return true;
+  }
+  function positionSelection(values) {
+    if (!canPositioning || !checkRoute() || !active) return false;
+    if (gesture) finishGesture(true);
+    if (!currentSelectionMatches()) { message.textContent = '内容已变化，请重新选择后移动'; return false; }
+    input(); return commitPosition(values, positionInfo());
+  }
+  function widthAtOrigin(width, info, id) {
+    const initial = positionCandidate({ x: info.x, y: info.y, width, breakpoint: info.breakpoint }, info, id);
+    if (!initial) return null;
+    runtime.setDocument(initial.document);
+    const resized = runtime.positionInfo(active.node, active.anchor);
+    if (!resized.supported) return null;
+    const x = Math.max(0, Math.min(1 - width, (info.box.left - resized.frame.left) / resized.frame.width));
+    const y = Math.max(0, Math.min(Math.max(0, 1 - resized.height), (info.box.top - resized.frame.top) / resized.frame.height));
+    const candidate = positionCandidate({ x, y, width, breakpoint: info.breakpoint }, resized, initial.id);
+    return candidate ? { candidate, info: resized } : null;
+  }
+  function setWidthFromControl() {
+    if (!canPositioning || !active || !checkRoute() || !currentSelectionMatches()) return;
+    if (gesture) finishGesture(true);
+    input(); const info = positionInfo(), width = Number(positionWidth.value) / 100;
+    if (!info.supported) return;
+    const result = widthAtOrigin(width, info);
+    if (result) commitPosition(result.candidate.values, result.info, result.candidate.id);
+    else { runtime.setDocument(manifest); message.textContent = '当前内容区域无法使用该宽度'; reposition(); }
+  }
+  function currentSelectionMatches() {
+    if (!active?.node.isConnected) return false;
+    if (active.node.parentElement?.closest('[data-agentshelf-field]')) return true;
+    const current = (active.isImage ? runtime.discoverImages() : runtime.discoverText()).find(item => item.node === active.node);
+    return current && patchKey(current.anchor) === patchKey(active.anchor);
+  }
+  function beginGesture(event, mode) {
+    if (!canPositioning || event.button !== 0 || !active || !checkRoute()) return;
+    input(); const info = positionInfo();
+    if (!info.supported) { message.textContent = info.reason || '此内容暂不支持移动'; return; }
+    positionMode = true;
+    gesture = { info, mode, pointerID: event.pointerId, handle: event.currentTarget, startX: event.clientX, startY: event.clientY, id: positionPatch(manifest, info.anchor, info.breakpoint)?.id || uuid(), pending: null };
+    try { event.currentTarget.setPointerCapture(event.pointerId); } catch (_) {}
+    event.preventDefault(); event.stopPropagation(); reposition();
+  }
+  function previewGesture(event) {
+    if (!gesture || event.pointerId !== gesture.pointerID) return;
+    if (!currentSelectionMatches()) { cancelGesture(); message.textContent = '内容已变化，请重新选择后移动'; return; }
+    const state = gesture.info, pixelX = event.clientX - gesture.startX, pixelY = event.clientY - gesture.startY;
+    if ((gesture.mode === 'width' ? Math.abs(pixelX) : Math.hypot(pixelX, pixelY)) < 2) {
+      if (gesture.pending) { gesture.pending = null; gesture.pendingInfo = null; runtime.setDocument(manifest); reposition(); }
+      event.preventDefault(); event.stopPropagation(); return;
+    }
+    const deltaX = pixelX / state.frame.width, deltaY = pixelY / state.frame.height;
+    const old = positionPatch(manifest, state.anchor, state.breakpoint);
+    const suggestedWidth = gesture.mode === 'move' && Math.abs(pixelX) >= 2 ? state.suggestedWidth : undefined;
+    const initialWidth = gesture.mode === 'move' ? (old?.position.width ?? suggestedWidth ?? state.width) : state.width;
+    const maximumWidth = gesture.mode === 'width' ? 1 - Math.max(0, state.x) : 1;
+    const width = Math.min(maximumWidth, Math.max(Math.min(24 / state.frame.width, maximumWidth), initialWidth + (gesture.mode === 'width' ? deltaX : 0)));
+    const x = Math.max(0, Math.min(1 - width, state.x + (gesture.mode === 'move' ? deltaX : 0)));
+    const height = state.element.getBoundingClientRect().height / state.frame.height;
+    const y = Math.max(0, Math.min(Math.max(0, 1 - height), state.y + (gesture.mode === 'move' ? deltaY : 0)));
+    const values = { x, y, breakpoint: state.breakpoint, ...(gesture.mode === 'width' || old?.position.width !== undefined || suggestedWidth !== undefined ? { width: Math.min(width, 1 - x) } : {}) };
+    let candidate, updatedInfo = { ...state, height };
+    if (gesture.mode === 'width') {
+      const result = widthAtOrigin(values.width, state, gesture.id);
+      candidate = result?.candidate; if (result) updatedInfo = result.info;
+    } else candidate = positionCandidate(values, updatedInfo, gesture.id);
+    if (candidate) { gesture.pending = candidate; gesture.pendingInfo = updatedInfo; runtime.setDocument(candidate.document); reposition(); }
+    else { runtime.setDocument(gesture.pending?.document || manifest); }
+    event.preventDefault(); event.stopPropagation();
+  }
+  function releaseGesture(value) { try { value.handle.releasePointerCapture(value.pointerID); } catch (_) {} }
+  function finishGesture(commit) {
+    const value = gesture; if (!value) return false;
+    gesture = null; releaseGesture(value);
+    if (commit && value.pending && checkRoute() && currentSelectionMatches()) return commitPosition(value.pending.values, value.pendingInfo || value.info, value.id);
+    runtime.setDocument(manifest); reposition(); return false;
+  }
+  function cancelGesture(notify = true, repositionNow = true) {
+    if (!gesture) return false;
+    const value = gesture; gesture = null; releaseGesture(value); runtime.setDocument(manifest);
+    if (notify && message) message.textContent = '已取消本次移动和宽度调整';
+    if (repositionNow) reposition(); return true;
+  }
+  function endPointerGesture(event) { if (gesture && event.pointerId === gesture.pointerID) { previewGesture(event); finishGesture(true); event.preventDefault(); event.stopPropagation(); } }
+  function cancelPointerGesture(event) { if (gesture && event.pointerId === gesture.pointerID) { cancelGesture(); event.preventDefault(); event.stopPropagation(); } }
+  function scrollOrResize() { if (gesture) cancelGesture(); reposition(); }
   function elementAnchor() { return active ? { selector: active.anchor.selector, tag: active.anchor.tag } : null; }
   function syncTypography() {
     if (!typography || !active) return;
@@ -167,12 +320,12 @@
     const legacy = node.parentElement?.closest('[data-agentshelf-field]');
     const isImage = node.nodeType === Node.ELEMENT_NODE && node.localName === 'img';
     const textEnabled = canText && node.nodeType === Node.TEXT_NODE && !styleOnly && !legacy;
-    if (isImage ? !canImages : (!textEnabled && !canTypography)) return false;
+    if (isImage ? (!canImages && !canPositioning) : (!textEnabled && !canTypography && !canPositioning)) return false;
     close();
     const patch = existingPatch(anchor);
     active = { anchor: JSON.parse(JSON.stringify(patch?.anchor || anchor)), node, textEnabled, isImage, token: uuid() };
     panel.querySelector('.head span').textContent = isImage ? '替换图片' : (canTypography ? '编辑文字与样式' : '编辑文字');
-    textarea.hidden = !textEnabled; typography.hidden = !canTypography || isImage; imageTools.hidden = !isImage;
+    textarea.hidden = !textEnabled; typography.hidden = !canTypography || isImage; imageTools.hidden = !isImage || !canImages;
     textarea.value = currentValue(); message.textContent = isImage ? '支持 PNG、JPEG、WebP；图片框和替代文字保持原样' : (textEnabled ? '修改自动保留；字体和样式作用于此文字所在元素' : '字体和样式作用于此文字所在元素'); panel.hidden = false; syncTypography(); reposition();
     if (textEnabled) { textarea.focus(); textarea.setSelectionRange(textarea.value.length, textarea.value.length); }
     lastHistoryKey = ''; syncHistoryControls(); return true;
@@ -190,7 +343,7 @@
     if (target && open(target.anchor, target.node)) { event.preventDefault(); event.stopPropagation(); }
   }
   function selectLegacyStyle(event) {
-    if (!canTypography || !(event.target instanceof Element) || !event.target.closest('[data-agentshelf-field]')) return;
+    if ((!canTypography && !canPositioning) || !(event.target instanceof Element) || !event.target.closest('[data-agentshelf-field]')) return;
     const target = textAtEvent(event);
     if (target) open(target.anchor, target.node, true);
   }
@@ -203,7 +356,7 @@
     if (hit && open(target.anchor, target.node)) { event.preventDefault(); event.stopPropagation(); }
   }
   function selectImage(event) {
-    if (!canImages || !(event.target instanceof Element)) return;
+    if ((!canImages && !canPositioning) || !(event.target instanceof Element)) return;
     const node = event.target.closest('img'), target = runtime.discoverImages().find(item => item.node === node);
     if (target && open(target.anchor, target.node)) { event.preventDefault(); event.stopPropagation(); }
   }
@@ -265,11 +418,13 @@
     return true;
   }
   function undo() {
+    if (gesture) return cancelGesture();
     if (!checkRoute() || !editing || !history.length) return false;
     future.push(serialise()); manifest = retainRegisteredAssets(JSON.parse(history.pop())); lastHistoryKey = ''; runtime.setDocument(manifest);
     if (active) { textarea.value = currentValue(); syncTypography(); } message.textContent = '已撤销上一步修改'; post(); reposition(); return true;
   }
   function redo() {
+    if (gesture) return cancelGesture();
     if (!checkRoute() || !editing || !future.length) return false;
     history.push(serialise()); manifest = retainRegisteredAssets(JSON.parse(future.pop())); lastHistoryKey = ''; runtime.setDocument(manifest);
     if (active) { textarea.value = currentValue(); syncTypography(); } message.textContent = '已重做上一步修改'; post(); reposition(); return true;
@@ -277,10 +432,12 @@
   function historyKeydown(event) {
     if (!editing || destroyed || event.isComposing) return;
     const inside = host && event.composedPath().includes(host);
+    if (event.key === 'Escape' && gesture) { cancelGesture(); event.preventDefault(); event.stopImmediatePropagation(); return; }
     if (event.key === 'Escape' && inside && active) { close(); event.preventDefault(); event.stopImmediatePropagation(); return; }
     if (!(event.metaKey || event.ctrlKey) || event.altKey || (event.key || '').toLowerCase() !== 'z') return;
     const target = event.target instanceof Element ? event.target : event.target?.parentElement;
     if (!inside && target?.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])')) return;
+    if (gesture) { cancelGesture(); event.preventDefault(); event.stopImmediatePropagation(); return; }
     if (!(event.shiftKey ? future.length : history.length) || !checkRoute()) return;
     event.preventDefault(); event.stopImmediatePropagation();
     event.shiftKey ? redo() : undo();
@@ -303,6 +460,20 @@
     imageTools.innerHTML = '<button type="button">替换图片…</button><input type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" hidden>';
     imageInput = imageTools.querySelector('input'); imageTools.querySelector('button').addEventListener('click', () => imageInput.click()); imageInput.addEventListener('change', readImage);
     panel.insertBefore(imageTools, typography);
+    positionTools = document.createElement('div'); positionTools.className = 'position-tools'; positionTools.hidden = !canPositioning;
+    positionTools.innerHTML = '<div class="position-row"><button type="button" data-position-toggle>移动/调整宽度</button><label>宽度（%）<input type="number" min="1" max="100" step="1" data-position-width aria-label="块宽度百分比"></label></div><p class="position-hint"></p>';
+    positionToggle = positionTools.querySelector('[data-position-toggle]'); positionWidth = positionTools.querySelector('[data-position-width]'); positionHint = positionTools.querySelector('.position-hint');
+    positionToggle.addEventListener('click', () => {
+      if (gesture) finishGesture(true);
+      const info = positionInfo(); if (!info.supported) { message.textContent = info.reason || '此内容暂不支持移动'; return; }
+      positionMode = !positionMode; message.textContent = positionMode ? '拖动移动柄；右侧方块调整宽度；按 Esc 取消本次拖动' : '已结束移动，可继续编辑文字'; reposition();
+    });
+    positionWidth.addEventListener('change', setWidthFromControl); panel.insertBefore(positionTools, message);
+    moveHandle = document.createElement('button'); moveHandle.type = 'button'; moveHandle.className = 'move-handle'; moveHandle.textContent = '移动'; moveHandle.setAttribute('aria-label', '拖动选中块'); moveHandle.hidden = true;
+    widthHandle = document.createElement('button'); widthHandle.type = 'button'; widthHandle.className = 'width-handle'; widthHandle.setAttribute('aria-label', '拖动调整宽度'); widthHandle.hidden = true;
+    moveHandle.addEventListener('pointerdown', event => beginGesture(event, 'move')); widthHandle.addEventListener('pointerdown', event => beginGesture(event, 'width'));
+    shadow.append(moveHandle, widthHandle);
+    shadow.querySelector('style').textContent += '.position-tools{margin-top:10px;border-top:1px solid #cbd5dd;padding-top:10px}.position-row{display:flex;align-items:center;gap:8px}.position-row label{display:flex;align-items:center;gap:4px}.position-row input{width:60px}.position-hint{margin:6px 0 0;line-height:1.4;color:#111}.move-handle{position:fixed;pointer-events:auto;cursor:move;touch-action:none;background:#e9f8ff;border-color:#087ea4;padding:3px 6px}.width-handle{position:fixed;width:14px;height:24px;padding:0;pointer-events:auto;cursor:ew-resize;touch-action:none;background:#087ea4;border-color:white;border-radius:3px}';
     shadow.querySelector('.head span').textContent = canTypography ? '编辑文字与样式' : '编辑文字';
     typography.addEventListener('input', styleInput);
     textarea.addEventListener('input', input);
@@ -314,18 +485,19 @@
     document.addEventListener('click', selectImage, true);
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('keydown', historyKeydown, true);
-    window.addEventListener('scroll', reposition, true); window.addEventListener('resize', reposition);
+    document.addEventListener('pointermove', previewGesture, true); document.addEventListener('pointerup', endPointerGesture, true); document.addEventListener('pointercancel', cancelPointerGesture, true);
+    window.addEventListener('scroll', scrollOrResize, true); window.addEventListener('resize', scrollOrResize);
   }
   function outside(event) { if (active && !event.composedPath().includes(host)) close(); }
   const api = Object.freeze({
-    collect(includeBaseline = false) { if (!checkRoute() || !editing) return []; if (active) input(); const value = serialise(); return !includeBaseline && value === baseline ? [] : [{ id: '/__universal/document', value, nonce: config.nonce }]; },
+    collect(includeBaseline = false) { if (!checkRoute() || !editing) return []; if (gesture) finishGesture(true); if (active) input(); const value = serialise(); return !includeBaseline && value === baseline ? [] : [{ id: '/__universal/document', value, nonce: config.nonce }]; },
     discover() { return runtime.discoverText().map(({ anchor, value, rect }) => ({ anchor, value, rect })); },
     discoverImages() { return runtime.discoverImages().map(({ anchor, src, alt }) => ({ anchor, src, alt })); },
     select(anchor) {
-      const candidate = runtime.discoverText().find(item => patchKey(item.anchor) === patchKey(anchor)) || (canImages ? runtime.discoverImages().find(item => patchKey(item.anchor) === patchKey(anchor)) : null);
+      const candidate = runtime.discoverText().find(item => patchKey(item.anchor) === patchKey(anchor)) || (canImages || canPositioning ? runtime.discoverImages().find(item => patchKey(item.anchor) === patchKey(anchor)) : null);
       return candidate ? open(candidate.anchor, candidate.node) : false;
     },
-    undo, redo, requestImage, receiveAsset, receiveAssetFailure,
+    undo, redo, requestImage, receiveAsset, receiveAssetFailure, positionState, positionSelection,
     setTypography(value) {
       if (!canTypography || !active || active.isImage || !value || typeof value !== 'object') return false;
       for (const property of ['font', 'fontSize', 'color', 'alignment', 'weight']) {
@@ -333,16 +505,18 @@
       }
       syncTypography(); return true;
     },
-    capabilities() { return { text: canText, typography: canTypography, images: canImages }; },
+    capabilities() { return { text: canText, typography: canTypography, images: canImages, positioning: canPositioning }; },
     status() { return runtime.status(); },
     // Native uses this after accepting/undoing an independently validated model.
     replaceDocument(value) { close(); for (const asset of value.assets) assetRegistry.set(asset.id, asset); manifest = retainRegisteredAssets(JSON.parse(JSON.stringify(value))); history.length = 0; future.length = 0; lastHistoryKey = ''; lastPosted = serialise(); baseline = serialise(); runtime.setDocument(manifest); syncHistoryControls(); },
     destroy() {
       close(); destroyed = true; syncHistoryControls(); runtime.destroy(); host?.remove();
       clearInterval(routeTimer); window.removeEventListener('hashchange', checkRoute); window.removeEventListener('popstate', checkRoute);
+      clearTimeout(layoutTimer); layoutTimer = null;
       pendingAssets.clear();
       document.removeEventListener('dblclick', handleDoubleClick, true); document.removeEventListener('click', selectLegacyStyle, true); document.removeEventListener('click', selectLinkText, true); document.removeEventListener('click', selectImage, true); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', historyKeydown, true);
-      window.removeEventListener('scroll', reposition, true); window.removeEventListener('resize', reposition);
+      document.removeEventListener('pointermove', previewGesture, true); document.removeEventListener('pointerup', endPointerGesture, true); document.removeEventListener('pointercancel', cancelPointerGesture, true);
+      window.removeEventListener('scroll', scrollOrResize, true); window.removeEventListener('resize', scrollOrResize);
     }
   });
   Object.defineProperty(window, '__agentShelfUniversalEditor', { value: api, configurable: true });

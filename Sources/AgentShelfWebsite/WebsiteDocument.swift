@@ -259,6 +259,8 @@ public struct WebsiteDocument: Sendable {
         if let asset = value["imageAsset"] as? String { lines.append("图片：" + String(asset.prefix(12))) }
         if let position = value["position"] as? [String: Any], let x = position["x"] as? Double, let y = position["y"] as? Double {
             lines.append(String(format: "位置：%.1f%% / %.1f%%", x * 100, y * 100))
+            if let width = position["width"] as? Double { lines.append(String(format: "宽度：%.1f%%", width * 100)) }
+            if let breakpoint = position["breakpoint"] as? String { lines.append("布局：" + (breakpoint == "compact" ? "窄屏" : "宽屏")) }
         }
         if let mime = value["mimeType"] as? String {
             lines.append("图片格式：" + mime)

@@ -5,12 +5,12 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">Edit your website in place. Hand the draft to your agent.</p>
-<p align="center"><strong>0.1.8 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.1.9 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 
 AgentShelf is a native Mac editor for website copy. Connect a GitHub repository and branch, or open a local website folder, edit text on the page, and save a local draft. Review and write the changes back yourself, or hand them to an agent for committing and publishing. A menu bar entry and a Q&A archive are also included. The current interface is in Simplified Chinese.
 
-**0.1.8 revision**: click a page image to replace it with a PNG, JPEG or WebP while preserving its frame and alternative text. Replacement supports undo, draft reopening and bundle publication to either source.
+**0.1.9 revision**: selected text blocks have separate move and width handles. Positions are stored relative to their container, with undo, drafts and production publication.
 
 ## Features
 
@@ -18,6 +18,7 @@ AgentShelf is a native Mac editor for website copy. Connect a GitHub repository 
 - **Two sources**: select a GitHub account, accessible repository and branch, or open a local project root or `public` folder.
 - **Typography**: select system, sans-serif, serif or monospace fonts; adjust 8–200px size, color, weight and alignment for the selected text's element, with undo / redo.
 - **Replace images**: click a normal page image to select a file. Private originals are deduplicated by digest; drafts hold references. Static PNG/JPEG/WebP only, up to 5 MiB, 8192 pixels per edge / 16 megapixels. CSS backgrounds, Canvas and inline SVG graphics need future adapters.
+- **Move and resize**: drag a selected independent text block or adjust its width while retaining the original DOM and flow. Wide-screen positions fall back to the original layout on narrow screens unless a separate narrow-screen position exists. Fixed positioning, existing translation and complex transforms report a clear limitation.
 - **Local drafts**: automatic and manual saving, before/after comparisons, and version conflict checks; saving a draft is separate from updating the source.
 - **Full-screen website view**: hide sidebars and app toolbars while keeping floating edit, save and exit controls.
 - **Agent CLI**: read the same drafts, inspect their sources and changes, submit copy, and check publishing status.
@@ -41,7 +42,7 @@ The script builds for the current Mac's architecture and writes these artifacts 
 | `AgentShelf.app` | Native app, including `Contents/Helpers/agentshelf` |
 | `agentshelf` | Standalone CLI for terminals, scripts and agents |
 | `AgentShelf_AgentShelfWebsite.bundle` | Website resources for the standalone CLI; keep beside the CLI when moving it |
-| `AgentShelf-0.1.8-macOS-<architecture>.zip` | App archive generated with `--zip` |
+| `AgentShelf-0.1.9-macOS-<architecture>.zip` | App archive generated with `--zip` |
 
 Local build artifacts use ad-hoc signing. The script does not perform Developer ID signing or Apple notarization.
 

@@ -4,7 +4,7 @@ import Foundation
 public enum WebsiteEditorCapabilities {
     public static let typography = true
     public static let images = true
-    public static let positioning = false
+    public static let positioning = true
     public static let insertion = false
 }
 

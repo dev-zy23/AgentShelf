@@ -412,6 +412,7 @@ final class WebsiteEditorModel: ObservableObject {
         do { try await synchronizeEdits() }
         catch { self.error = error.localizedDescription; return }
         guard let source, canSubmit, let document, let snapshot else { return }
+        webView.resignEditingFocus()
         reviewing = false; publishing = true; error = nil
         draftTask?.cancel(); draftTask = nil
         let request = generation

@@ -109,8 +109,38 @@
     const assetBaseURL = new URL(options.assetBaseURL || '.', location.href);
     const assetPreviews = new Map();
     const imageBoxes = new WeakMap();
-    let effects = [], targets = [], documentChanged = true, destroyed = false, scheduled = false, lastStatus = '', conflicts = [];
+    let effects = [], targets = [], documentChanged = true, destroyed = false, applying = false, scheduled = false, lastStatus = '', conflicts = [];
+    let positionLayoutChanged = false;
     const observer = new MutationObserver(() => schedule());
+    const positionContainers = new Map();
+    const positionResizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(entries => {
+      if (destroyed) return;
+      let changed = false;
+      for (const entry of entries) {
+        const previous = positionContainers.get(entry.target);
+        if (!previous) continue;
+        // Read the final live padding box, not an intermediate observer entry
+        // from temporarily restoring our own width during source inspection.
+        const size = [entry.target.clientWidth, entry.target.clientHeight];
+        if (previous[0] !== size[0] || previous[1] !== size[1]) {
+          positionContainers.set(entry.target, size); changed = true;
+        }
+      }
+      if (changed) { positionLayoutChanged = true; documentChanged = true; schedule(); }
+    }) : null;
+    function trackPositionContainers(containers) {
+      for (const container of positionContainers.keys()) if (!containers.has(container)) {
+        positionResizeObserver?.unobserve(container); positionContainers.delete(container);
+      }
+      if (destroyed || options.observe === false) return;
+      for (const container of containers) {
+        const known = positionContainers.has(container);
+        positionContainers.set(container, [container.clientWidth, container.clientHeight]);
+        // Retain observations across applies. Re-observing every time would
+        // generate a fresh initial notification and a permanent apply loop.
+        if (!known) positionResizeObserver?.observe(container, { box: 'border-box' });
+      }
+    }
     function ownsImage(effect) {
       const sources = pictureSources(effect.node);
       return imageIdentity(effect.node) === effect.value && sources.length === effect.sources.length && sources.every((source, index) => source === effect.sources[index]);
@@ -118,14 +148,19 @@
     function observe() {
       if (!destroyed && options.observe !== false) observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['id', 'class', 'hidden', 'style', 'src', 'srcset', 'aria-expanded'] });
     }
+    function ownsStyle(effect) {
+      return effect.node.style.getPropertyValue(effect.property) === effect.value && effect.node.style.getPropertyPriority(effect.property) === effect.appliedPriority;
+    }
+    function restoreStyle(effect) {
+      if (!ownsStyle(effect)) return;
+      if (effect.original) writeStyle(effect.node, effect.property, effect.original, effect.originalPriority, true);
+      else effect.node.style.removeProperty(effect.property);
+    }
     function restore() {
       for (const effect of effects.reverse()) {
         if (effect.kind === 'text') { if (effect.node.nodeValue === effect.value) effect.node.nodeValue = effect.original; }
         else if (effect.kind === 'style') {
-          if (effect.node.style.getPropertyValue(effect.property) === effect.value && effect.node.style.getPropertyPriority(effect.property) === effect.appliedPriority) {
-            if (effect.original) writeStyle(effect.node, effect.property, effect.original, effect.originalPriority, true);
-            else effect.node.style.removeProperty(effect.property);
-          }
+          restoreStyle(effect);
         } else if (effect.kind === 'attribute') {
           if (effect.node.getAttribute(effect.name) === effect.value) {
             if (effect.original === null) effect.node.removeAttribute(effect.name); else effect.node.setAttribute(effect.name, effect.original);
@@ -166,8 +201,8 @@
     }
     function applyStyle(node, style) {
       if (!style || typeof style !== 'object') return;
-      // Only the validated typography properties receive an important override.
-      // Positioning and image-layout effects retain their ordinary priority.
+      // Override only the validated typography properties; source declarations
+      // and their priorities remain recorded for undo and document teardown.
       if (fonts[style.font]) setStyle(node, 'font-family', fonts[style.font], 'important');
       if (Number.isFinite(style.fontSize) && style.fontSize >= 8 && style.fontSize <= 200) setStyle(node, 'font-size', style.fontSize + 'px', 'important');
       if (/^#[\da-f]{6}([\da-f]{2})?$/i.test(style.color || '')) setStyle(node, 'color', style.color, 'important');
@@ -175,17 +210,133 @@
       if (Number.isInteger(style.weight) && style.weight >= 100 && style.weight <= 900 && style.weight % 100 === 0) setStyle(node, 'font-weight', String(style.weight), 'important');
     }
     function activePosition(position) {
-      return position && position.coordinateSpace === 'relative' && (position.breakpoint === 'base' || (position.breakpoint === 'compact' && matchMedia('(max-width: 640px)').matches));
+      return position && position.coordinateSpace === 'relative' && position.breakpoint === currentBreakpoint();
     }
-    function applyPosition(node, position, container) {
-      if (!activePosition(position)) return;
-      if (![position.x, position.y].every(value => Number.isFinite(value) && value >= 0 && value <= 1)) return;
-      // Never reparent framework-owned content. Absolute positioning only applies
-      // when the recorded container is already the element's parent.
-      if (node.parentElement !== container) return;
-      if (getComputedStyle(container).position === 'static') setStyle(container, 'position', 'relative');
-      setStyle(node, 'position', 'absolute'); setStyle(node, 'left', position.x * 100 + '%'); setStyle(node, 'top', position.y * 100 + '%');
-      if (Number.isFinite(position.width) && position.width > 0 && position.width + position.x <= 1) setStyle(node, 'width', position.width * 100 + '%');
+    function currentBreakpoint() { return matchMedia('(max-width: 640px)').matches ? 'compact' : 'base'; }
+    function setPositionStyle(node, property, value) {
+      setStyle(node, property, value, 'important'); effects[effects.length - 1].positionEffect = true;
+    }
+    function withSourcePositionStyles(read) {
+      const owned = effects.filter(effect => effect.kind === 'style' && effect.positionEffect && ownsStyle(effect));
+      if (!owned.length) return read();
+      if (!applying) {
+        if (observer.takeRecords().length) { documentChanged = true; schedule(); }
+        observer.disconnect();
+      }
+      for (const effect of owned.slice().reverse()) restoreStyle(effect);
+      try { return read(); }
+      finally {
+        for (const effect of owned) writeStyle(effect.node, effect.property, effect.value, effect.appliedPriority);
+        if (!applying) observe();
+      }
+    }
+    function sourceScales(element) {
+      let x = 1, y = 1, parentX = 1, parentY = 1;
+      for (let current = element; current; current = current.parentElement) {
+        if (!(current instanceof HTMLElement)) return { reason: 'unsupported-transform' };
+        const style = getComputedStyle(current);
+        if (['fixed', 'sticky'].includes(style.position)) return { reason: 'unsupported-position' };
+        if (style.translate && style.translate !== 'none') return { reason: 'source-translate' };
+        if ((style.rotate && style.rotate !== 'none' && !/^0(?:deg|rad|turn)?$/.test(style.rotate)) ||
+            (style.perspective && style.perspective !== 'none')) return { reason: 'unsupported-transform' };
+        let sx = 1, sy = 1;
+        if (style.transform && style.transform !== 'none') {
+          let matrix; try { matrix = new DOMMatrixReadOnly(style.transform); } catch (_) { return { reason: 'unsupported-transform' }; }
+          if (style.transform.startsWith('matrix3d(') || !matrix.is2D || Math.abs(matrix.b) > 0.000001 || Math.abs(matrix.c) > 0.000001 || matrix.a <= 0 || matrix.d <= 0) return { reason: 'unsupported-transform' };
+          sx *= matrix.a; sy *= matrix.d;
+        }
+        if (style.scale && style.scale !== 'none') {
+          const scale = style.scale.trim().split(/\s+/).map(Number);
+          if (scale.some(value => !Number.isFinite(value) || value <= 0) || scale.length > 2) return { reason: 'unsupported-transform' };
+          sx *= scale[0]; sy *= scale[1] ?? scale[0];
+        }
+        const zoom = Number(style.zoom);
+        if (Number.isFinite(zoom) && zoom > 0) { sx *= zoom; sy *= zoom; }
+        x *= sx; y *= sy;
+        if (current !== element) { parentX *= sx; parentY *= sy; }
+      }
+      return { x, y, parentX, parentY };
+    }
+    function movementElement(node) {
+      if (!(node instanceof Node)) return null;
+      let element = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+      // SVG viewBox coordinates are not CSS layout pixels. Keep SVG text
+      // editable, but do not infer a movement box or move its HTML ancestor.
+      if (!(element instanceof HTMLElement) || !allowedElement(element)) return null;
+      if (element.localName !== 'img') {
+        while (element.parentElement && ['inline', 'contents', 'ruby', 'ruby-text'].includes(getComputedStyle(element).display)) element = element.parentElement;
+      }
+      return !(element instanceof HTMLElement) || element === document.body || element === document.documentElement ? null : element;
+    }
+    function positionContainer(element) {
+      let container = getComputedStyle(element).position === 'absolute' && element.offsetParent instanceof Element ? element.offsetParent : element.parentElement;
+      for (; container; container = container.parentElement) {
+        if (container !== element && container.contains(element) && allowedElement(container) && container.clientWidth > 0 && container.clientHeight > 0) return container;
+      }
+      return null;
+    }
+    function suggestedTextWidth(element, frame, box, scales) {
+      if (!(element.localName === 'p' || /^h[1-6]$/.test(element.localName)) || element.children.length || !element.textContent.trim() || box.width < frame.width * 0.85) return undefined;
+      const style = getComputedStyle(element);
+      if (style.backgroundImage !== 'none' || !['transparent', 'rgba(0, 0, 0, 0)'].includes(style.backgroundColor)) return undefined;
+      const border = ['borderLeftWidth', 'borderRightWidth', 'borderTopWidth', 'borderBottomWidth'].map(name => parseFloat(style[name]) || 0);
+      if (border.some(value => value > 0)) return undefined;
+      const range = document.createRange(); range.selectNodeContents(element);
+      const rects = Array.from(range.getClientRects()).filter(rect => rect.width > 0 && rect.height > 0);
+      if (!rects.length || rects.some(rect => Math.abs(rect.top - rects[0].top) > 1)) return undefined;
+      const ink = range.getBoundingClientRect().width;
+      const padding = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+      const width = Math.ceil((ink / scales.x) + padding + 2) * scales.x;
+      return width > 0 && width < box.width - 1 && width <= frame.width ? width / frame.width : undefined;
+    }
+    function positionGeometry(node, preferredAnchor, requestedContainer) {
+      const element = movementElement(node);
+      if (!element || !element.isConnected || !visible(element)) return { supported: false, reason: 'unsupported-element' };
+      const container = requestedContainer || positionContainer(element);
+      if (!(container instanceof Element) || container === element || !container.contains(element)) return { supported: false, reason: 'invalid-container', element };
+      const metrics = withSourcePositionStyles(() => ({ element: sourceScales(element), container: sourceScales(container) }));
+      if (metrics.element.reason || metrics.container.reason) return { supported: false, reason: metrics.element.reason || metrics.container.reason, element, container };
+      const rect = element.getBoundingClientRect(), parent = container.getBoundingClientRect();
+      const box = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+      const frame = { left: parent.left + container.clientLeft * metrics.container.x, top: parent.top + container.clientTop * metrics.container.y,
+        width: container.clientWidth * metrics.container.x, height: container.clientHeight * metrics.container.y };
+      if (![...Object.values(box), ...Object.values(frame)].every(Number.isFinite) || box.width <= 0 || box.height <= 0 || frame.width <= 0 || frame.height <= 0) return { supported: false, reason: 'empty-box', element, container };
+      const legacy = element.closest('[data-agentshelf-field]');
+      const image = effects.find(effect => effect.kind === 'image' && effect.node === element && ownsImage(effect));
+      const text = effects.find(effect => effect.kind === 'text' && effect.node === node && effect.value === node.nodeValue);
+      const preferredText = preferredAnchor?.textNodeIndex !== undefined ? preferredAnchor : null;
+      const anchor = image ? clone(image.anchor) :
+        (node.nodeType === Node.TEXT_NODE && node.parentElement === element && !legacy ? clone(text?.anchor || preferredText || anchorFor(node)) : anchorFor(element));
+      const result = { supported: true, element, anchor, container, containerAnchor: anchorFor(container), box, frame,
+        x: (box.left - frame.left) / frame.width, y: (box.top - frame.top) / frame.height,
+        width: box.width / frame.width, height: box.height / frame.height, breakpoint: currentBreakpoint() };
+      result.suggestedWidth = suggestedTextWidth(element, frame, box, metrics.element);
+      Object.defineProperty(result, '_metrics', { value: metrics.element });
+      return result;
+    }
+    function positionInfo(node, preferredAnchor) { return positionGeometry(node, preferredAnchor); }
+    function applyPosition(node, position, container, preferredAnchor, phase) {
+      if (!activePosition(position)) return null;
+      if (![position.x, position.y].every(value => Number.isFinite(value) && value >= 0 && value <= 1)) return 'unsupported';
+      let geometry = positionGeometry(node, preferredAnchor, container);
+      if (!geometry.supported) return geometry.reason;
+      const element = geometry.element;
+      if (phase !== 'translate' && position.width !== undefined) {
+        if (!Number.isFinite(position.width) || position.width <= 0 || position.width + position.x > 1) return 'unsupported';
+        setPositionStyle(element, 'box-sizing', 'border-box');
+        setPositionStyle(element, 'min-width', '0px'); setPositionStyle(element, 'max-width', 'none');
+        setPositionStyle(element, 'width', position.width * geometry.frame.width / geometry._metrics.x + 'px');
+        geometry = positionGeometry(node, preferredAnchor, container);
+        if (!geometry.supported) return geometry.reason;
+      }
+      if (phase === 'width') return null;
+      // Independent translate preserves the source position, offsets, transform,
+      // DOM ancestry and the original flow slot. CSS pixels are converted from
+      // viewport geometry using only the ancestor scale, not the element's own.
+      const dx = (geometry.frame.left + position.x * geometry.frame.width - geometry.box.left) / geometry._metrics.parentX;
+      const dy = (geometry.frame.top + position.y * geometry.frame.height - geometry.box.top) / geometry._metrics.parentY;
+      setPositionStyle(element, 'translate', dx + 'px ' + dy + 'px');
+      return null;
     }
     function apply() {
       if (destroyed) return conflicts;
@@ -205,7 +356,8 @@
         let nodes; try { nodes = document.querySelectorAll(target.anchor.selector); } catch (_) { return false; }
         return nodes.length === 1 && nodes[0] === target.element && target.element.innerHTML === target.html;
       })) return conflicts;
-      observer.disconnect(); restore(); conflicts = [];
+      applying = true; observer.disconnect(); restore(); conflicts = [];
+      const activePositionContainers = new Set();
       documentChanged = false; targets = [];
       try {
         if (!locationMatches) { conflicts.push({ id: '', reason: 'route-changed' }); return conflicts; }
@@ -213,7 +365,10 @@
           conflicts.push({ id: '', reason: 'unsupported' }); return conflicts;
         }
         // Resolve against the unmodified DOM before changing any adjacent text.
-        const pending = manifest.patches.filter(patch => routePath(patch.pagePath) === pagePath).map(patch => ({ patch, target: resolve(patch.anchor), container: patch.position ? resolve(patch.position.container) : null }));
+        const pending = manifest.patches.filter(patch => routePath(patch.pagePath) === pagePath &&
+          (patch.text !== undefined || patch.style || patch.imageAsset !== undefined || activePosition(patch.position)))
+          .map(patch => ({ patch, target: resolve(patch.anchor), container: activePosition(patch.position) ? resolve(patch.position.container) : null }));
+        const positions = new Map(), ambiguousPositions = new Set();
         for (const { patch, target, container } of pending) {
           if (target.reason) { conflicts.push({ id: patch.id, reason: target.reason }); continue; }
           if (patch.text !== undefined) {
@@ -243,26 +398,63 @@
             for (const attribute of attributes) attribute.value = attribute.node.getAttribute(attribute.name);
             effects.push({ kind: 'image', node: target.element, sources, attributes, anchor: clone(patch.anchor), src: target.element.getAttribute('src'), value: imageIdentity(target.element) });
           }
-          if (patch.position) {
-            if (container?.reason || target.element.parentElement !== container?.element) conflicts.push({ id: patch.id, reason: container?.reason || 'changed' });
-            else applyPosition(target.element, patch.position, container.element);
+          if (activePosition(patch.position)) {
+            if (container?.reason) conflicts.push({ id: patch.id, reason: container.reason });
+            else {
+              const element = movementElement(target.node), previous = positions.get(element);
+              if (previous && JSON.stringify(previous.patch.position) !== JSON.stringify(patch.position)) ambiguousPositions.add(element);
+              // Identical declarations are coalesced by a stable ID; conflicting
+              // same-breakpoint positions are rejected, never last-array-wins.
+              if (!previous || patch.id < previous.patch.id) positions.set(element, { patch, target, container });
+            }
           }
+        }
+        const positionRequests = [];
+        for (const [element, value] of positions) {
+          if (ambiguousPositions.has(element)) { conflicts.push({ id: value.patch.id, reason: 'ambiguous-position' }); continue; }
+          positionRequests.push({ id: value.patch.id, node: value.target.node, position: value.patch.position,
+            container: value.container.element, anchor: value.patch.anchor });
         }
         for (const insertion of manifest.insertions.filter(item => routePath(item.pagePath) === pagePath)) {
           if (typeof insertion.text !== 'string' || !insertion.position) { conflicts.push({ id: insertion.id, reason: 'unsupported' }); continue; }
-          if (!activePosition(insertion.position)) continue;
           const target = resolve(insertion.position.container);
           if (target.reason) { conflicts.push({ id: insertion.id, reason: target.reason }); continue; }
           const node = document.createElement('div'); node.dataset.agentshelfInsertion = insertion.id; node.textContent = insertion.text;
           target.element.append(node); effects.push({ kind: 'insert', node });
-          setStyle(node, 'white-space', 'pre-wrap'); applyStyle(node, insertion.style); applyPosition(node, insertion.position, target.element);
+          setStyle(node, 'white-space', 'pre-wrap'); applyStyle(node, insertion.style);
+          // An insertion without a position for this breakpoint still appears
+          // in ordinary flow instead of disappearing on compact screens.
+          if (activePosition(insertion.position)) positionRequests.push({ id: insertion.id, node, position: insertion.position, container: target.element });
+        }
+        // Width changes may reflow text and increase a shared container's
+        // height. Finish all normal-flow widths before deriving translations
+        // from the resulting padding boxes, independent of patch array order.
+        const depth = request => { let count = 0; for (let node = movementElement(request.node); node; node = node.parentElement) count += 1; return count; };
+        positionRequests.sort((a, b) => depth(a) - depth(b) || a.id.localeCompare(b.id));
+        for (const request of positionRequests) {
+          request.failure = applyPosition(request.node, request.position, request.container, request.anchor, 'width');
+          if (request.failure) conflicts.push({ id: request.id, reason: request.failure });
+        }
+        for (const request of positionRequests) {
+          if (request.failure) continue;
+          const reason = applyPosition(request.node, request.position, request.container, request.anchor, 'translate');
+          if (reason) conflicts.push({ id: request.id, reason });
+          else activePositionContainers.add(request.container);
         }
         targets = pending.filter(item => !item.target.reason).map(item => ({ anchor: item.patch.anchor, element: item.target.element, html: item.target.element.innerHTML }));
         return conflicts;
       } finally {
+        trackPositionContainers(activePositionContainers);
+        applying = false;
         observe();
         const status = JSON.stringify(conflicts);
         if (status !== lastStatus) { lastStatus = status; options.onStatus?.(clone(conflicts)); }
+        if (positionLayoutChanged && !destroyed) {
+          positionLayoutChanged = false;
+          // A source-driven container resize moved the rendered target. Let
+          // editor chrome follow it without creating another manifest edit.
+          options.onLayout?.();
+        }
       }
     }
     function schedule() {
@@ -292,7 +484,7 @@
     window.addEventListener('hashchange', routeChanged); window.addEventListener('popstate', routeChanged);
     apply();
     return Object.freeze({
-      apply, resolve, keyFor,
+      apply, resolve, keyFor, positionInfo,
       setDocument(value) { manifest = clone(value); documentChanged = true; return apply(); },
       setAssetPreview(id, dataURL) {
         if (!/^[\da-f]{64}$/.test(id) || typeof dataURL !== 'string' || dataURL.length > 7 * 1024 * 1024 || !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(dataURL)) return false;
@@ -307,7 +499,7 @@
         });
       },
       status() { return clone(conflicts); },
-      destroy() { if (destroyed) return; destroyed = true; observer.disconnect(); window.removeEventListener('resize', resize); window.removeEventListener('hashchange', routeChanged); window.removeEventListener('popstate', routeChanged); restore(); }
+      destroy() { if (destroyed) return; destroyed = true; observer.disconnect(); positionResizeObserver?.disconnect(); positionContainers.clear(); window.removeEventListener('resize', resize); window.removeEventListener('hashchange', routeChanged); window.removeEventListener('popstate', routeChanged); restore(); }
     });
   }
   const api = Object.freeze({ version: 1, create, resolve, keyFor, routePath, pageForLocation });

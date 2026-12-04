@@ -5,12 +5,12 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">在原网页上改文字，把草稿交给 Agent。</p>
-<p align="center"><strong>0.1.8 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.1.9 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center">简体中文 · <a href="README.en.md">English</a></p>
 
 AgentShelf 是一个原生 Mac 网页文案编辑器。连接 GitHub 仓库分支，或打开本地网站文件夹，在网页中修改文字并保存草稿；随后自行核对并写回来源，或让 Agent 接手提交和发布。菜单栏与问答记录也保留在同一个应用中。当前界面为简体中文。
 
-**0.1.8 修订**：点击网页图片后可导入 PNG、JPEG 或 WebP 替换，保留图片框和替代文字；支持撤销、草稿重开和两来源整包写回。
+**0.1.9 修订**：选中文字块后，可用独立手柄移动位置、调整宽度；位置以所在区域的比例保存，继续支持撤销、草稿和正式写回。
 
 ## 功能
 
@@ -18,6 +18,7 @@ AgentShelf 是一个原生 Mac 网页文案编辑器。连接 GitHub 仓库分�
 - **两种来源**：GitHub 账号、可访问仓库与分支选择，以及本地项目根目录、`public`、`dist`、`build` 或 `out` 静态目录。
 - **文字样式**：浮动编辑栏可选系统、无衬线、衬线和等宽字体，调整 8–200px 字号、颜色、字重及对齐；作用于所选文字所在元素，支持撤销 / 重做。
 - **替换图片**：点击普通网页图片后选择新文件；私有原件按摘要去重，草稿只保存引用。图片最大 5 MiB、8192 像素边长 / 1600 万像素，仅支持静态 PNG、JPEG、WebP；CSS 背景图、Canvas 和内嵌 SVG 图形待后续适配。
+- **移动与宽度**：选中独立文字块，用手柄拖动或调整宽度；保留原 DOM 和正常文档流。宽屏位置在窄屏默认回到原排版，可单独记录窄屏位置；固定定位、已有位移和复杂变换会明确提示当前限制。
 - **本机草稿**：自动保存、手动保存、修改前后对比和版本冲突检查；保存草稿与写回正式内容分开进行。
 - **网页全屏**：隐藏侧栏和应用工具栏，保留悬浮编辑、保存与退出操作。
 - **Agent CLI**：读取同一份草稿、核对来源和差异、提交文案并检查发布状态。
@@ -41,7 +42,7 @@ open outputs/AgentShelf.app
 | `AgentShelf.app` | 原生图形应用，含 `Contents/Helpers/agentshelf` |
 | `agentshelf` | 独立 CLI，供终端、脚本与 Agent 调用 |
 | `AgentShelf_AgentShelfWebsite.bundle` | 独立 CLI 的网页资源；移动 CLI 时应一并保留 |
-| `AgentShelf-0.1.8-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
+| `AgentShelf-0.1.9-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
 
 本地构建产物采用 ad-hoc 签名；脚本不执行 Developer ID 签名或 Apple 公证。
 
