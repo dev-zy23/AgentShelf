@@ -2,7 +2,7 @@ import Foundation
 
 public enum ProductInfo {
     public static let name = "AgentShelf"
-    public static let version = "0.1.4"
+    public static let version = "0.1.5"
     public static let bundleIdentifier = "dev.zy23.AgentShelf"
 }
 

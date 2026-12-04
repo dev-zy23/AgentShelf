@@ -162,7 +162,8 @@ final class WebsiteEditorModel: ObservableObject {
         notice = "已保留本机草稿。选择账号、仓库与分支后，点击“开始加载”继续。"
     }
 
-    func open(_ newSource: any WebsiteProjectSource, force: Bool = false, restoreDraft: Bool = true) async {
+    func open(_ newSource: any WebsiteProjectSource, force: Bool = false, restoreDraft: Bool = true,
+              allowCachedFallback: Bool = true) async {
         guard !terminating, !publishing else { return }
         if !force, source?.location == newSource.location, document != nil, preview != nil,
            sourceAuthorized, loadFailure == nil, webView.errorMessage == nil { return }
@@ -180,9 +181,10 @@ final class WebsiteEditorModel: ObservableObject {
         if !sameSource {
             webView.release()
             snapshot = nil; document = nil; preview = nil; draft = nil; receipt = nil; publication = nil
+            hasConflict = false; offline = false; preservationConflict = false
         }
-        source = newSource; sourceAuthorized = true
-        error = nil; notice = nil; loading = true; hasConflict = false; offline = false; preservationConflict = false
+        source = newSource
+        error = nil; notice = nil; loading = true
         loadStartedAt = Date()
         loadProgress = WebsiteLoadProgress(stage: newSource.location.kind == .github ? .checkingAccount : .readingContent)
         let report: WebsiteLoadProgressHandler = { [weak self] progress in
@@ -200,14 +202,15 @@ final class WebsiteEditorModel: ObservableObject {
             do {
                 let loaded: WebsiteSnapshot
                 var fallbackFailure: String?
+                var usedCachedFallback = false
                 do { loaded = try await newSource.load(progress: report) }
                 catch {
                     try Task.checkCancellation()
                     let recoverable = (error as? GitHubError) == .network || (error as? GitHubError) == .timeout || (error as? GitHubError) == .serviceUnavailable
-                    if recoverable, let github = newSource as? GitHubWebsiteSource, let cached = await github.cached() {
+                    if allowCachedFallback, recoverable, let github = newSource as? GitHubWebsiteSource, let cached = await github.cached() {
                         loaded = cached
                         guard request == generation, timedOutGeneration != request, !Task.isCancelled else { return }
-                        offline = true
+                        usedCachedFallback = true
                         fallbackFailure = "\(loadProgress?.stage.title ?? "读取网站")失败：\(error.localizedDescription) 当前保留上次缓存，可重试刷新。"
                         notice = "当前显示已缓存的网站，草稿仍可保存；重新连接后才能提交。"
                     } else { throw error }
@@ -215,6 +218,13 @@ final class WebsiteEditorModel: ObservableObject {
                 try Task.checkCancellation()
                 guard request == generation, timedOutGeneration != request else { return }
                 acceptLoadProgress(WebsiteLoadProgress(stage: .validating), generation: request)
+                if sameSource, let original = snapshot, let preserved = draft, preserved.hasChanges,
+                   original.contentPath != loaded.contentPath || original.resourceRoot != loaded.resourceRoot {
+                    hasConflict = true
+                    error = "来源中的文案位置已变化。已保留原网页与草稿，未改变草稿基准。请核对来源后再继续。"
+                    notice = "可继续保留当前草稿；若要采用最新来源，请在“下一步”中明确确认放弃草稿。"
+                    return
+                }
                 var content = loaded.content, baseline = loaded.content, baseRevision = loaded.revision
                 var restoredDraft: WebsiteDraft?, restoredReceipt: WebsiteSaveReceipt?
                 var conflict = false
@@ -233,6 +243,12 @@ final class WebsiteEditorModel: ObservableObject {
                 }
                 try Task.checkCancellation()
                 guard request == generation, timedOutGeneration != request else { return }
+                if sameSource, conflict {
+                    hasConflict = true; offline = usedCachedFallback
+                    error = "来源中的正式文案已更新。当前仍显示原草稿页面，草稿和原基准均已保留，提交已暂停。"
+                    notice = "可继续保留草稿并核对修改；若要采用最新来源，请在“下一步”中明确确认放弃草稿。"
+                    return
+                }
                 acceptLoadProgress(WebsiteLoadProgress(stage: .preparingPreview), generation: request)
                 let value = try WebsiteDocument(content: content, originalContent: baseline)
                 let preparedSnapshot = copy(loaded, content: baseline, revision: baseRevision)
@@ -243,7 +259,8 @@ final class WebsiteEditorModel: ObservableObject {
                 // Commit a complete, validated replacement together. A refresh
                 // leaves the previous DOM and document visible until this point.
                 snapshot = preparedSnapshot; document = value; draft = restoredDraft; receipt = restoredReceipt
-                selectedPageID = pageID; hasConflict = conflict
+                selectedPageID = pageID; hasConflict = conflict; offline = usedCachedFallback
+                sourceAuthorized = true; preservationConflict = false
                 error = conflict ? WebsiteSourceError.changed.localizedDescription : fallbackFailure
                 if !conflict, restoredDraft?.hasChanges == true { notice = "已恢复这个来源尚未提交的本机草稿。" }
                 renderNonce = nonce; preview = preparedPreview; renderID = UUID().uuidString
@@ -290,7 +307,7 @@ final class WebsiteEditorModel: ObservableObject {
 
     func retryLoading() async {
         guard !loading, !publishing, let source else { return }
-        await open(source, force: true)
+        await open(source, force: true, allowCachedFallback: preview == nil)
     }
 
     func retryPreview() async {
@@ -346,7 +363,7 @@ final class WebsiteEditorModel: ObservableObject {
         catch { self.error = error.localizedDescription }
     }
 
-    func reloadSource() async { if let source { await open(source, force: true) } }
+    func reloadSource() async { await refreshWebsite() }
 
     func discardDraftAndReload() async {
         guard let source, !publishing else { return }
@@ -447,24 +464,23 @@ final class WebsiteEditorModel: ObservableObject {
 
     func refreshWebsite() async {
         guard !publishing, !loading, !terminating, document != nil else { return }
+        guard let source else {
+            error = "当前来源尚未连接。草稿仍保留，请重新选择来源并点击“开始加载”。"
+            return
+        }
         let request = generation
         await synchronizeSavedReceipt()
         guard request == generation else { return }
-        if hasChanges || source == nil || !sourceAuthorized {
-            do {
-                try await preserveCurrentDraft()
-                guard request == generation else { return }
-                try rebuildPreview()
-                notice = "已刷新当前草稿预览，尚未提交的文字仍然保留。"
-            } catch { self.error = error.localizedDescription }
-        } else {
-            if let source {
-                await open(source, force: true)
-                if !loading, loadFailure == nil, !hasChanges {
-                    publicationTask?.cancel()
-                    publicationTask = Task { [weak self] in await self?.checkPublication() }
-                }
-            }
+        // A source refresh always reads the latest source. Local draft-only
+        // rendering remains a separate, explicitly named menu action.
+        await open(source, force: true, allowCachedFallback: false)
+        guard generation == request + 1, self.source?.location == source.location,
+              !loading, loadFailure == nil, error == nil,
+              !hasConflict, !offline, sourceAuthorized else { return }
+        notice = hasChanges ? "已重新读取最新网页资源，未提交草稿与原基准仍保留。" : "已重新读取来源并刷新最新页面。"
+        if !hasChanges {
+            publicationTask?.cancel()
+            publicationTask = Task { [weak self] in await self?.checkPublication() }
         }
     }
 

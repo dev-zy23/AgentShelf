@@ -269,7 +269,9 @@ struct WebsiteCanvasView: View {
                 Spacer()
                 Button(editor.editing ? "预览模式" : "编辑文字") { Task { await editor.toggleEditing() } }.disabled(editor.preview == nil || editor.publishing || editor.loading || catalogLoading)
                 Button("保存草稿") { Task { await editor.saveDraft() } }.keyboardShortcut("s").disabled(editor.preview == nil || editor.publishing || editor.loading || catalogLoading)
-                Button("刷新网站") { Task { await editor.refreshWebsite() } }.disabled(editor.preview == nil || editor.publishing || editor.loading || catalogLoading)
+                Button(editor.location?.kind == .folder ? "重新读取文件夹" : "重新读取仓库") { Task { await editor.refreshWebsite() } }
+                    .help("重新读取来源的最新文案、样式、脚本和图片，再刷新页面；未提交草稿会保留，冲突时不会覆盖。")
+                    .disabled(editor.preview == nil || editor.publishing || editor.loading || catalogLoading)
                 Button(action: enterFullscreen) { Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right") }
                     .help("全屏预览网页（⇧⌘F）").accessibilityLabel("全屏预览")
                     .keyboardShortcut("f", modifiers: [.command, .shift])
