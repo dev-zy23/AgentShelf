@@ -311,7 +311,7 @@ final class VideoStudioViewModel: ObservableObject {
         if let existing,existing.currentItem?.asset === prepared.asset {
             livePreview=prepared;previewRecipe=frozen
             pendingPreviewFocus=nil
-            if abs(existing.currentTime().seconds-target)>0.002 {playback.seek(to:target)}
+            if abs(existing.currentTime().seconds-target)>0.002 {playback.seek(to:target,userInitiated:false)}
             return
         }
         let active=existing ?? AVPlayer(),rate=existing?.rate ?? 0,volume=existing?.volume ?? 1,muted=existing?.isMuted ?? false
@@ -326,7 +326,7 @@ final class VideoStudioViewModel: ObservableObject {
         // Set it before awaiting seek, so a user's later pause remains final.
         active.rate=rate
         let outcome=await VideoPreviewSeek.wait(start:{completion in
-            active.seek(to:CMTime(seconds:target,preferredTimescale:600),toleranceBefore:.zero,toleranceAfter:.zero,completionHandler:completion)
+            playback.seekInternally(on:active,to:CMTime(seconds:target,preferredTimescale:600),completion:completion)
         },cancel:{item.cancelPendingSeeks()})
         guard previewGeneration==generation,previewContext==context,player === active,active.currentItem === item else{return}
         if outcome == .cancelled {throw CancellationError()}
@@ -336,7 +336,7 @@ final class VideoStudioViewModel: ObservableObject {
             livePreview=previousPlan;previewRecipe=previousRecipe
             active.replaceCurrentItem(with:previousItem)
             if previousItem == nil {player=nil}
-            else {playback.seek(to:current.isFinite ? current:0);active.rate=rate}
+            else {playback.seek(to:current.isFinite ? current:0,userInitiated:false);active.rate=rate}
             if outcome == .timedOut {throw VideoRenderError.timedOut}
             throw VideoRenderError.unreadableMedia
         }

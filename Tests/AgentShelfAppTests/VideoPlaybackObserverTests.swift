@@ -89,6 +89,47 @@ final class VideoPlaybackObserverTests:XCTestCase {
         first.pause();second.pause()
     }
 
+    func testItemObservationPreservesMatchingInternalSeekButReplacementAndDetachClearIt()async throws {
+        let dir=try directory(),url=try await movie(in:dir),player=AVPlayer(url:url),playback=VideoPlaybackObserver()
+        playback.attach(player);defer{player.pause();playback.attach(nil)}
+        try await ready(playback,player)
+        let b=AVPlayerItem(url:url)
+        player.replaceCurrentItem(with:b)
+        let target=b.currentTime()
+        XCTAssertTrue(target.isNumeric)
+        // Model registers B before the queued currentItem KVO refresh observes
+        // it. Force that exact refresh synchronously, without yielding.
+        let tokenB=playback.beginInternalSeek(on:player,to:target)
+        playback.refresh()
+        let beforeB=playback.transportRevision
+        NotificationCenter.default.post(name:.AVPlayerItemTimeJumped,object:b)
+        XCTAssertEqual(playback.transportRevision,beforeB,"Observing B must retain the already registered B seek")
+
+        let c=AVPlayerItem(url:url)
+        player.replaceCurrentItem(with:c);playback.refresh()
+        let beforeC=playback.transportRevision
+        NotificationCenter.default.post(name:.AVPlayerItemTimeJumped,object:c)
+        XCTAssertGreaterThan(playback.transportRevision,beforeC,"An old B operation cannot suppress C's native jump")
+        playback.finishInternalSeek(tokenB)
+
+        let tokenC=playback.beginInternalSeek(on:player,to:c.currentTime())
+        playback.attach(nil)
+        let detached=playback.transportRevision
+        NotificationCenter.default.post(name:.AVPlayerItemTimeJumped,object:c)
+        XCTAssertEqual(playback.transportRevision,detached)
+        // Reattaching the same C must not resurrect its pre-detach operation.
+        playback.attach(player)
+        let reattached=playback.transportRevision
+        NotificationCenter.default.post(name:.AVPlayerItemTimeJumped,object:c)
+        XCTAssertGreaterThan(playback.transportRevision,reattached,"Detach must clear even a matching item operation")
+        playback.finishInternalSeek(tokenC)
+        let cancelled=playback.beginInternalSeek(on:player,to:c.currentTime())
+        playback.finishInternalSeek(cancelled,succeeded:false)
+        let afterCancellation=playback.transportRevision
+        NotificationCenter.default.post(name:.AVPlayerItemTimeJumped,object:c)
+        XCTAssertGreaterThan(playback.transportRevision,afterCancellation,"Failed or interrupted seeks leave no successful receipt")
+    }
+
     func testObserverIsReleasedWhilePlayerRemainsAliveAndCanAttachAgain()async throws {
         let dir=try directory(),player=AVPlayer(url:try await movie(in:dir))
         var playback:VideoPlaybackObserver?=VideoPlaybackObserver()

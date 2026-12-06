@@ -34,7 +34,7 @@ public actor VideoRenderer {
               session.supportedFileTypes.contains(.mp4) else { throw VideoRenderError.unsupportedExport }
         session.outputURL = temporary; session.outputFileType = .mp4
         session.videoComposition = plan.video; session.audioMix = plan.audio
-        session.timeRange = CMTimeRange(start: .zero, duration: Self.time(plan.duration))
+        session.timeRange = plan.timeRange
         session.shouldOptimizeForNetworkUse = true
         try await run(session, progress: progress)
         try Task.checkCancellation()
@@ -156,7 +156,8 @@ public actor VideoRenderer {
         let composition: AVMutableComposition
         let video: AVMutableVideoComposition
         let audio: AVMutableAudioMix
-        let duration: Double
+        let timeRange: CMTimeRange
+        var duration: Double { timeRange.duration.seconds }
     }
     private struct AudioPart {
         let track: AVMutableCompositionTrack
@@ -213,62 +214,68 @@ public actor VideoRenderer {
         videoComposition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(recipe.frameRate))
         var instructions: [AVMutableVideoCompositionInstruction] = []
         var audioParts: [AudioPart] = [], voices: [ClosedRange<Double>] = []
-        var cursor = 0.0
+        var cursor = CMTime.zero
         for clip in recipe.clips {
             try Task.checkCancellation()
             let source = sources[clip.assetID]!
             guard let track = source.video else { throw VideoRenderError.missingVideo }
             let range = try Self.trim(start: clip.trimStart, end: clip.trimEnd, duration: source.duration)
-            let duration = range.duration.seconds / clip.speed
-            let inserted = CMTimeRange(start: Self.time(cursor), duration: range.duration)
+            // Quantize each edited duration once, then accumulate the exact
+            // same CMTime for segments and instructions. Accumulating Doubles
+            // separately can leave a one-tick gap after fractional speeds;
+            // AVFoundation rejects the entire video composition for that gap.
+            let scaledDuration = Self.time(range.duration.seconds / clip.speed)
+            let duration = scaledDuration.seconds
+            let inserted = CMTimeRange(start: cursor, duration: range.duration)
             do { try videoTrack.insertTimeRange(range, of: track, at: inserted.start) }
             catch { throw VideoRenderError.unreadableMedia }
-            videoTrack.scaleTimeRange(inserted, toDuration: Self.time(duration))
+            videoTrack.scaleTimeRange(inserted, toDuration: scaledDuration)
             guard let size = source.videoSize, let preferred = source.videoTransform else { throw VideoRenderError.missingVideo }
             let geometry = try Self.geometry(size: size, preferred: preferred, clip: clip, output: videoComposition.renderSize)
             let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
-            layer.setCropRectangle(geometry.crop, at: Self.time(cursor))
-            layer.setTransform(geometry.transform, at: Self.time(cursor))
+            layer.setCropRectangle(geometry.crop, at: cursor)
+            layer.setTransform(geometry.transform, at: cursor)
             // Fades are measured in the edited clip's timeline seconds, just
             // like its original audio. A fresh layer explicitly resets opacity
             // for every clip, including silent or muted sources.
-            let opacity = Self.envelope(start: cursor, duration: duration, volume: 1,
+            let opacity = Self.envelope(start: cursor.seconds, duration: duration, volume: 1,
                 fadeIn: clip.fadeIn, fadeOut: clip.fadeOut, ducking: [], duckFactor: 1)
-            layer.setOpacity(Float(opacity.first?.volume ?? 1), at: Self.time(cursor))
+            layer.setOpacity(Float(opacity.first?.volume ?? 1), at: cursor)
             for pair in zip(opacity, opacity.dropFirst()) {
                 layer.setOpacityRamp(fromStartOpacity: Float(pair.0.volume), toEndOpacity: Float(pair.1.volume),
                     timeRange: CMTimeRange(start: Self.time(pair.0.time), duration: Self.time(pair.1.time - pair.0.time)))
             }
             let instruction = AVMutableVideoCompositionInstruction()
-            instruction.timeRange = CMTimeRange(start: Self.time(cursor), duration: Self.time(duration))
+            instruction.timeRange = CMTimeRange(start: cursor, duration: scaledDuration)
             instruction.backgroundColor = CGColor(gray: 0, alpha: 1)
             instruction.layerInstructions = [layer]
             instructions.append(instruction)
             if let audio = source.audio, let available = source.audioRange, clip.originalVolume > 0,
                let part = try insertAudio(source: audio, available: available, requested: range, at: cursor, speed: clip.speed,
-                    maximumDuration: duration, composition: composition, volume: clip.originalVolume,
+                    maximumDuration: scaledDuration, composition: composition, volume: clip.originalVolume,
                     fadeIn: clip.fadeIn, fadeOut: clip.fadeOut, music: false) {
                 audioParts.append(part)
                 if recipe.duckOriginalAudio { voices.append(part.start...(part.start + part.duration)) }
             }
-            cursor += duration
-            guard cursor.isFinite, cursor <= 86_400 else { throw VideoRenderError.invalidRecipe("时间线超过可处理范围。") }
+            cursor = cursor + scaledDuration
+            guard cursor.isNumeric, cursor.seconds <= 86_400 else { throw VideoRenderError.invalidRecipe("时间线超过可处理范围。") }
         }
         for clip in recipe.audioClips {
             try Task.checkCancellation()
-            guard clip.start < cursor else { throw VideoRenderError.invalidRecipe("音轨的时间线起点必须位于视频结束前。") }
+            let start = Self.time(clip.start)
+            guard start < cursor else { throw VideoRenderError.invalidRecipe("音轨的时间线起点必须位于视频结束前。") }
             let source = sources[clip.assetID]!
             guard let track = source.audio, let available = source.audioRange else { throw VideoRenderError.missingAudio }
             let range = try Self.trim(start: clip.trimStart, end: clip.trimEnd, duration: source.duration)
-            if let part = try insertAudio(source: track, available: available, requested: range, at: clip.start, speed: 1,
-                maximumDuration: cursor - clip.start, composition: composition, volume: clip.volume,
+            if let part = try insertAudio(source: track, available: available, requested: range, at: start, speed: 1,
+                maximumDuration: cursor - start, composition: composition, volume: clip.volume,
                 fadeIn: clip.fadeIn, fadeOut: clip.fadeOut, music: clip.role == .music) {
                 audioParts.append(part)
                 if clip.role == .narration, clip.volume > 0 { voices.append(part.start...(part.start + part.duration)) }
             }
         }
         videoComposition.instructions = instructions
-        if includesText, !recipe.texts.isEmpty { videoComposition.animationTool = try Self.textTool(recipe: recipe, duration: cursor) }
+        if includesText, !recipe.texts.isEmpty { videoComposition.animationTool = try Self.textTool(recipe: recipe, duration: cursor.seconds) }
         let mix = AVMutableAudioMix()
         mix.inputParameters = audioParts.map { part in
             let parameters = AVMutableAudioMixInputParameters(track: part.track)
@@ -284,24 +291,36 @@ public actor VideoRenderer {
             parameters.setVolume(0, at: Self.time(part.start + part.duration))
             return parameters
         }
-        return Plan(composition: composition, video: videoComposition, audio: mix, duration: cursor)
+        let timeRange = CMTimeRange(start: .zero, duration: cursor)
+        // These are already materialized in-memory tracks, so validation does
+        // not decode media or perform another file/network read.
+        let valid: Bool
+        if #available(macOS 15, *) {
+            valid = videoComposition.isValid(for: composition.tracks, assetDuration: cursor,
+                timeRange: timeRange, validationDelegate: nil)
+        } else {
+            valid = try await videoComposition.isValid(for: composition, timeRange: timeRange, validationDelegate: nil)
+        }
+        try Task.checkCancellation()
+        guard valid else { throw VideoRenderError.invalidRecipe("视频时间线合成无效，无法准备画面。") }
+        return Plan(composition: composition, video: videoComposition, audio: mix, timeRange: timeRange)
     }
 
-    private func insertAudio(source: AVAssetTrack, available: CMTimeRange, requested: CMTimeRange, at start: Double, speed: Double,
-                             maximumDuration: Double, composition: AVMutableComposition, volume: Double,
+    private func insertAudio(source: AVAssetTrack, available: CMTimeRange, requested: CMTimeRange, at start: CMTime, speed: Double,
+                             maximumDuration: CMTime, composition: AVMutableComposition, volume: Double,
                              fadeIn: Double, fadeOut: Double, music: Bool) throws -> AudioPart? {
         let intersection = CMTimeRangeGetIntersection(requested, otherRange: available)
         guard intersection.isValid, intersection.duration.seconds > 0 else { return nil }
-        let offset = (intersection.start - requested.start).seconds / speed
-        let duration = min(intersection.duration.seconds / speed, maximumDuration - offset)
-        guard duration > 0 else { return nil }
+        let offset = Self.time((intersection.start - requested.start).seconds / speed)
+        let duration = CMTimeMinimum(Self.time(intersection.duration.seconds / speed), maximumDuration - offset)
+        guard duration > .zero else { return nil }
         guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw VideoRenderError.exportFailed }
-        let range = CMTimeRange(start: intersection.start, duration: Self.time(duration * speed))
-        let position = Self.time(start + offset)
+        let range = CMTimeRange(start: intersection.start, duration: CMTimeMinimum(intersection.duration, Self.time(duration.seconds * speed)))
+        let position = start + offset
         do { try track.insertTimeRange(range, of: source, at: position) }
         catch { throw VideoRenderError.unreadableMedia }
-        track.scaleTimeRange(CMTimeRange(start: position, duration: range.duration), toDuration: Self.time(duration))
-        return AudioPart(track: track, start: start + offset, duration: duration, volume: volume,
+        track.scaleTimeRange(CMTimeRange(start: position, duration: range.duration), toDuration: duration)
+        return AudioPart(track: track, start: position.seconds, duration: duration.seconds, volume: volume,
             fadeIn: fadeIn, fadeOut: fadeOut, music: music)
     }
 

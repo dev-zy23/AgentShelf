@@ -64,6 +64,46 @@ final class VideoAutomaticPreviewTests:XCTestCase {
         let after=await f.probe.count;XCTAssertEqual(after,before,"Caption edits must not rebuild source tracks")
     }
 
+    func testQueuedInternalTimeJumpDoesNotCancelLaterCaptionFocus()async throws {
+        let f=try await fixture(),player=try XCTUnwrap(f.model.player),item=try XCTUnwrap(player.currentItem)
+        let before=f.model.playback.transportRevision
+        // Post during the registered seek, finish it, then edit without yielding
+        // MainActor. Its UI notification handler must run after this edit.
+        let token=f.model.playback.beginInternalSeek(on:player,to:item.currentTime())
+        NotificationCenter.default.post(name:.AVPlayerItemTimeJumped,object:item)
+        f.model.playback.finishInternalSeek(token)
+        // AVFoundation may also finish first and publish TimeJumped afterwards.
+        let completedToken=f.model.playback.beginInternalSeek(on:player,to:item.currentTime())
+        f.model.playback.finishInternalSeek(completedToken)
+        f.model.recipe.texts=[VideoTextOverlay(text:"迟到通知仍可定位",start:0.25,end:0.45,fontSize:18)]
+        NotificationCenter.default.post(name:.AVPlayerItemTimeJumped,object:item)
+        do {
+            try await wait{f.model.previewIsCurrent && !f.model.previewPreparing && f.model.playback.currentTime>=0.25}
+        } catch {
+            XCTFail("Focus state: current=\(f.model.previewIsCurrent), preparing=\(f.model.previewPreparing), time=\(f.model.playback.currentTime), revision=\(f.model.playback.transportRevision), before=\(before), error=\(String(describing:f.model.previewError))")
+            throw error
+        }
+        XCTAssertEqual(f.model.playback.transportRevision,before,"Our queued seek notification must not become user intent")
+        XCTAssertLessThan(f.model.playback.currentTime,0.45)
+    }
+
+    func testNativeSeekDuringCaptionPreparationTakesPriorityOverAutomaticFocus()async throws {
+        let f=try await fixture(),player=try XCTUnwrap(f.model.player)
+        f.model.recipe.texts=[VideoTextOverlay(text:"尊重手动位置",start:0.25,end:0.45,fontSize:18)]
+        let before=f.model.playback.transportRevision
+        // Use AVPlayer directly, like AVKit, rather than the model seek API.
+        let completed=await withCheckedContinuation{continuation in
+            player.seek(to:CMTime(seconds:0.1,preferredTimescale:600),toleranceBefore:.zero,toleranceAfter:.zero){
+                continuation.resume(returning:$0)
+            }
+        }
+        XCTAssertTrue(completed)
+        try await wait{f.model.previewIsCurrent && !f.model.previewPreparing}
+        XCTAssertGreaterThan(f.model.playback.transportRevision,before)
+        XCTAssertEqual(player.currentTime().seconds,0.1,accuracy:0.025)
+        XCTAssertEqual(f.model.playback.currentTime,0.1,accuracy:0.025)
+    }
+
     func testMetadataOnlyChangesSeekOrSaveWithoutPreparingNewSourceTracks()async throws {
         let f=try await fixture(),player=try XCTUnwrap(f.model.player),item=try XCTUnwrap(player.currentItem),before=await f.probe.count
         f.model.title="改名不会重建预览";f.model.recipe.coverTime=0.2
