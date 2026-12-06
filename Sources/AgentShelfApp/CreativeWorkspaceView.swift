@@ -473,7 +473,7 @@ struct CreativeWorkspaceView: View {
     @ViewBuilder private var page:some View {
         switch model.page {
         case .image:if model.images.isEmpty{empty("添加图片后逐张精修")}else{ImageStudioView(model:model.image,embedded:true)}
-        case .video:if model.videos.isEmpty{empty("添加一个或多个视频后开始制作")}else{VStack(spacing:0){StudioAdaptiveToolbar { SubtitleToolsView(model:model.subtitleTools).studioLayoutRegion("video.subtitleControls") } trailing: { EmptyView() }.padding(.horizontal,12).padding(.vertical,8);VideoStudioView(model:model.video,embedded:true,assetIDs:model.current?.assetIDs)}}
+        case .video:if model.videos.isEmpty{empty("添加一个或多个视频后开始制作")}else{VideoStudioView(model:model.video,embedded:true,assetIDs:model.current?.assetIDs,subtitleTools:model.subtitleTools)}
         case .publication:PublicationStudioView(model:model.publication,managesDraftSelection:false,importAction:model.chooseImport,
             projectDrafts:model.publicationChoices,selectProjectDraft:{id in Task{do{try await model.selectPublication(id)}catch{model.error=error.localizedDescription}}},
             createProjectDraft:{platform,format in Task{await model.collaboration.createDraft(platform:platform,format:format)}})

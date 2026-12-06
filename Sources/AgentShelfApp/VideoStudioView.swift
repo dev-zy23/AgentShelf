@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import AVKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 import AgentShelfMedia
@@ -13,7 +14,8 @@ final class VideoStudioViewModel: ObservableObject {
     @Published private(set) var assets: [MediaAsset] = []
     @Published private(set) var projects: [MediaProject] = []
     @Published private(set) var project: MediaProject?
-    @Published private(set) var player: AVPlayer?
+    @Published private(set) var player: AVPlayer? { didSet { playback.attach(player) } }
+    let playback = VideoPlaybackObserver()
     @Published private(set) var progress = 0.0
     @Published private(set) var working = false
     @Published private(set) var phase = ""
@@ -36,8 +38,12 @@ final class VideoStudioViewModel: ObservableObject {
     private var previewURL: URL?
     private var previewRecipe: VideoRecipe?
     private var renderedProject: MediaProject?
+    private var playbackDurationChanges: AnyCancellable?
 
-    init(library: MediaLibrary) { self.library = library }
+    init(library: MediaLibrary) {
+        self.library = library
+        playbackDurationChanges = playback.$duration.removeDuplicates().dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }
+    }
     var recording: Bool { recordingStarted != nil }
     var dirty: Bool { project?.title != title || (try? project?.decodeRecipe(VideoRecipe.self)) != recipe }
     var estimatedDuration: Double {
@@ -49,6 +55,14 @@ final class VideoStudioViewModel: ObservableObject {
         guard var rendered = previewRecipe, player != nil else { return false }
         rendered.coverTime = recipe.coverTime
         return rendered == recipe
+    }
+    var timelineRecipe: VideoRecipe { player != nil ? previewRecipe ?? recipe : recipe }
+    var timelineClipDurations: [Double] {
+        timelineRecipe.clips.map { max(0, ($0.trimEnd ?? asset($0.assetID)?.duration ?? 0) - $0.trimStart) / max(0.25, $0.speed) }
+    }
+    var timelineDuration: Double {
+        if player != nil, playback.duration > 0 { return playback.duration }
+        return timelineClipDurations.reduce(0, +)
     }
     func asset(_ id: String) -> MediaAsset? { assets.first { $0.id == id } }
 
@@ -304,7 +318,7 @@ final class VideoStudioViewModel: ObservableObject {
                 player?.pause()
                 if let old = previewURL, old != result { try? FileManager.default.removeItem(at: old) }
                 if preview { previewURL = result } else { previewURL = nil }
-                player = AVPlayer(url: result); previewRecipe = frozen; renderedProject = snapshot
+                previewRecipe = frozen; renderedProject = snapshot; player = AVPlayer(url: result)
                 if preview { notice = "已生成与导出一致的画面、字幕和混音预览。" }
                 else {
                     do { _ = try await library.registerArtifact(file: result, project: snapshot, kind: .video)
@@ -366,15 +380,17 @@ final class VideoStudioViewModel: ObservableObject {
 struct VideoStudioView: View {
     @StateObject private var model: VideoStudioViewModel
     @State private var tab = 0
+    @State private var parametersCollapsed = false
+    private let subtitleTools: SubtitleToolsModel?
     private let embedded: Bool
     private let assetIDs: Set<String>?
-    init(library: MediaLibrary, embedded: Bool = false, assetIDs: [String]? = nil) {
+    init(library: MediaLibrary, embedded: Bool = false, assetIDs: [String]? = nil, subtitleTools: SubtitleToolsModel? = nil) {
         _model = StateObject(wrappedValue: VideoStudioViewModel(library: library))
-        self.embedded = embedded; self.assetIDs = assetIDs.map(Set.init)
+        self.embedded = embedded; self.assetIDs = assetIDs.map(Set.init); self.subtitleTools = subtitleTools
     }
-    init(model: VideoStudioViewModel, embedded: Bool = false, assetIDs: [String]? = nil) {
+    init(model: VideoStudioViewModel, embedded: Bool = false, assetIDs: [String]? = nil, subtitleTools: SubtitleToolsModel? = nil) {
         _model = StateObject(wrappedValue: model)
-        self.embedded = embedded; self.assetIDs = assetIDs.map(Set.init)
+        self.embedded = embedded; self.assetIDs = assetIDs.map(Set.init); self.subtitleTools = subtitleTools
     }
     private var visibleAssets: [MediaAsset] {
         let allowed = assetIDs ?? (embedded ? Set(model.project?.assetIDs ?? []) : nil)
@@ -384,24 +400,33 @@ struct VideoStudioView: View {
         HSplitView {
             libraryColumn.frame(minWidth: 170, idealWidth: 190, maxWidth: 230)
             StudioWorkspaceFrame(id: "video") { header } content: {
-                VStack(alignment: .leading, spacing: 12) {
-                if let player = model.player { NativeVideoPlayer(player: player).frame(minHeight: 200, idealHeight: 300, maxHeight: 380) }
-                else { ContentUnavailableView(model.recipe.clips.isEmpty ? "导入视频，开始制作" : "生成预览查看效果", systemImage: "film.stack", description: Text("添加多个片段与独立音轨，再生成准确预览。"))
-                    .frame(maxWidth: .infinity).frame(height: 200) }
-                if !model.previewIsCurrent, model.player != nil { Text("配方已更新；点“生成预览”查看新的画面与混音。") }
-                VideoTimelineStrip(recipe: model.recipe, duration: model.estimatedDuration,
-                    clipDurations: model.recipe.clips.map { max(0, ($0.trimEnd ?? model.asset($0.assetID)?.duration ?? 0) - $0.trimStart) / max(0.25, $0.speed) },
-                    player: model.player).frame(height: 96)
-                status
-                Picker("编辑区域", selection: $tab) {
-                    Text("画面片段 \(model.recipe.clips.count)").tag(0)
-                    Text("标题与字幕 \(model.recipe.texts.count)").tag(1)
-                    Text("音轨 \(model.recipe.audioClips.count)").tag(2)
-                    Text("输出与封面").tag(3)
-                }.pickerStyle(.segmented)
-                ScrollView { editorContent.padding(.vertical, 4).disabled(model.switching) }.frame(maxHeight: .infinity)
-                }.padding(.top, 12)
-            }.padding(12).frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                GeometryReader { geometry in
+                    VStack(alignment: .leading, spacing: 6) {
+                        videoPreview
+                            .frame(minHeight: 0, maxHeight: .infinity)
+                            .layoutPriority(1)
+                            .studioLayoutRegion("video.preview")
+                        VideoTimelineStrip(recipe: model.timelineRecipe, duration: model.timelineDuration,
+                            clipDurations: model.timelineClipDurations, playback: model.playback).frame(height: 76)
+                            .studioLayoutRegion("video.timeline")
+                        HStack(spacing: 6) {
+                            Picker("编辑区域", selection: $tab) {
+                                Text("画面 \(model.recipe.clips.count)").tag(0)
+                                Text("文字 \(model.recipe.texts.count)").tag(1)
+                                Text("音轨 \(model.recipe.audioClips.count)").tag(2)
+                                Text("输出与封面").tag(3)
+                            }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: .infinity)
+                            Button(parametersCollapsed ? "展开参数" : "收起参数") { parametersCollapsed.toggle() }
+                        }.frame(maxWidth: .infinity).controlSize(.small).studioLayoutRegion("video.tabs")
+                        if !parametersCollapsed {
+                            ScrollView { editorContent.padding(.vertical, 2).disabled(model.switching) }
+                                .frame(height: min(146, max(100, geometry.size.height * 0.23)))
+                                .font(.callout).controlSize(.small)
+                                .studioLayoutRegion("video.editor")
+                        }
+                    }.padding(.top, 6)
+                }
+            }.padding(8).frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .foregroundStyle(.black)
         .disabled(model.terminating)
@@ -410,6 +435,15 @@ struct VideoStudioView: View {
         .alert("视频处理未完成", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("好") { model.error = nil }
         } message: { Text(model.error ?? "") }
+    }
+    @ViewBuilder private var videoPreview: some View {
+        if let player = model.player {
+            NativeVideoPlayer(player: player)
+        } else {
+            ContentUnavailableView(model.recipe.clips.isEmpty ? "导入视频，开始制作" : "生成预览查看效果",
+                systemImage: "film.stack", description: Text("添加片段与音轨，再生成准确预览。"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
     private var libraryColumn: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -449,13 +483,20 @@ struct VideoStudioView: View {
         }.padding(12)
     }
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             if !embedded { BlackPlaceholderTextField("作品名称", text: $model.title).textFieldStyle(.roundedBorder) }
             StudioAdaptiveToolbar {
                 HStack(spacing: 8) { saveControls }.studioLayoutRegion("video.controls")
             } trailing: {
-                HStack(spacing: 8) { renderControls }
+                HStack(spacing: 6) {
+                    renderControls
+                    if let subtitleTools { SubtitleToolsView(model: subtitleTools) }
+                }
             }
+            if !model.previewIsCurrent, model.player != nil {
+                Text("配方已更新；生成预览后查看新效果。").font(.caption)
+            }
+            status.font(.caption)
         }.controlSize(.small).disabled(model.switching)
     }
     @ViewBuilder private var saveControls: some View {
@@ -469,7 +510,7 @@ struct VideoStudioView: View {
     }
     @ViewBuilder private var status: some View {
         if model.working { HStack { ProgressView(value: model.progress); Text(model.phase); Button("取消") { model.cancel() } } }
-        if let notice = model.notice { Text(notice).font(.callout).frame(maxWidth: .infinity, alignment: .leading) }
+        if let notice = model.notice { Text(notice).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading) }
         if model.recording {
             VStack(alignment: .leading, spacing: 6) {
                 TimelineView(.periodic(from: .now, by: 1)) { context in Text("正在录制旁白 " + String(Int(context.date.timeIntervalSince(model.recordingStarted ?? context.date))) + " 秒").foregroundStyle(.red) }
@@ -543,22 +584,26 @@ struct VideoStudioView: View {
     let duration: Double
     let onUp: () -> Void, onDown: () -> Void, onSplit: (Double) -> Void, onRemove: () -> Void
     @State private var cut = 0.0
+    @State private var advanced = false
     var body: some View {
         GroupBox {
-            VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack { Text(name).font(.headline).lineLimit(2); Spacer(); Button("上移", action: onUp); Button("下移", action: onDown); Button("移除", role: .destructive, action: onRemove) }
                 VideoFieldGrid { VideoNumberField("起点（原件秒）", value: $clip.trimStart)
                     VideoNumberField("终点", value: Binding(get: { clip.trimEnd ?? duration }, set: { clip.trimEnd = $0 }))
                     VideoNumberField("倍速", value: $clip.speed) }
-                VideoFieldGrid { VideoNumberField("分割位置（原件秒）", value: $cut); Button("在此处分割") { onSplit(cut) }
-                    Picker("旋转", selection: $clip.rotation) { ForEach([0, 90, 180, 270], id: \.self) { Text("\($0)°").tag($0) } }
-                    Picker("适配", selection: $clip.contentMode) { Text("完整画面").tag(VideoContentMode.fit); Text("铺满裁切").tag(VideoContentMode.fill) } }
-                HStack { Text("源画面裁切（0–1）"); Spacer(); Button("全幅") { clip.crop = MediaRect() } }
-                VideoFieldGrid { VideoNumberField("X", value: $clip.crop.x); VideoNumberField("Y", value: $clip.crop.y)
-                    VideoNumberField("宽", value: $clip.crop.width); VideoNumberField("高", value: $clip.crop.height)
+                DisclosureGroup("分割、裁切与声音", isExpanded: $advanced) {
+                    VideoFieldGrid { VideoNumberField("分割位置（原件秒）", value: $cut); Button("在此处分割") { onSplit(cut) }
+                        Picker("旋转", selection: $clip.rotation) { ForEach([0, 90, 180, 270], id: \.self) { Text("\($0)°").tag($0) } }
+                        Picker("适配", selection: $clip.contentMode) { Text("完整画面").tag(VideoContentMode.fit); Text("铺满裁切").tag(VideoContentMode.fill) } }
+                    HStack { Text("源画面裁切（0–1）"); Spacer(); Button("全幅") { clip.crop = MediaRect() } }
+                    VideoFieldGrid { VideoNumberField("X", value: $clip.crop.x); VideoNumberField("Y", value: $clip.crop.y)
+                        VideoNumberField("宽", value: $clip.crop.width); VideoNumberField("高", value: $clip.crop.height)
+                    }
+                    VideoFieldGrid { VideoNumberField("原声音量（0–1）", value: $clip.originalVolume)
+                        VideoNumberField("淡入（秒）", value: $clip.fadeIn); VideoNumberField("淡出（秒）", value: $clip.fadeOut) }
                 }
-                VideoFieldGrid { VideoNumberField("原声音量（0–1）", value: $clip.originalVolume)
-                    VideoNumberField("淡入（秒）", value: $clip.fadeIn); VideoNumberField("淡出（秒）", value: $clip.fadeOut) }
+
             }
         }.onAppear { cut = clip.trimStart + ((clip.trimEnd ?? duration) - clip.trimStart) / 2 }
     }
@@ -569,7 +614,7 @@ struct VideoStudioView: View {
     let onRemove: () -> Void
     var body: some View {
         GroupBox {
-            VStack(spacing: 9) {
+            VStack(spacing: 5) {
                 HStack { Text("独立文字层").font(.headline); Spacer(); Button("移除", role: .destructive, action: onRemove) }
                 TextEditor(text: $value.text).frame(minHeight: 55).border(Color.black.opacity(0.3))
                 VideoFieldGrid { VideoNumberField("开始（秒）", value: $value.start); VideoNumberField("结束", value: $value.end); VideoNumberField("字号（px）", value: $value.fontSize) }
@@ -589,7 +634,7 @@ struct VideoStudioView: View {
     let onRemove: () -> Void
     var body: some View {
         GroupBox {
-            VStack(spacing: 9) {
+            VStack(spacing: 5) {
                 HStack { Text(name).font(.headline).lineLimit(2); Spacer(); Picker("类型", selection: $value.role) { ForEach(VideoAudioRole.allCases, id: \.self) { Text($0.label).tag($0) } }.frame(maxWidth: 140); Button("移除", role: .destructive, action: onRemove) }
                 VideoFieldGrid { VideoNumberField("时间线开始（秒）", value: $value.start); VideoNumberField("原件起点", value: $value.trimStart)
                     VideoNumberField("原件终点", value: Binding(get: { value.trimEnd ?? duration }, set: { value.trimEnd = $0 })) }
@@ -604,7 +649,7 @@ struct VideoStudioView: View {
     @Binding var value: Double
     init(_ label: String, value: Binding<Double>) { self.label = label; _value = value }
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) { Text(label).font(.caption); TextField("", value: $value, format: .number.precision(.fractionLength(0...3)))
+        VStack(alignment: .leading, spacing: 2) { Text(label).font(.caption); TextField("", value: $value, format: .number.precision(.fractionLength(0...3)))
             .textFieldStyle(.roundedBorder).frame(minWidth: 55, maxWidth: .infinity).accessibilityLabel(label) }
     }
 }
@@ -613,7 +658,7 @@ struct VideoStudioView: View {
     private let content: Content
     init(@ViewBuilder content: () -> Content) { self.content = content() }
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), alignment: .leading)], alignment: .leading, spacing: 9) { content }
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), alignment: .leading)], alignment: .leading, spacing: 5) { content }
     }
 }
 
@@ -621,28 +666,27 @@ private extension VideoAudioRole {
     var label: String { self == .narration ? "旁白" : self == .ambience ? "环境音" : "音乐" }
 }
 
-@MainActor private struct VideoTimelineStrip: View {
+@MainActor struct VideoTimelineStrip: View {
     let recipe: VideoRecipe
     let duration: Double
     let clipDurations: [Double]
-    let player: AVPlayer?
+    let playback: VideoPlaybackObserver
     var body: some View {
         GeometryReader { geometry in
-        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
             Canvas { context, size in
                 let total = duration.isFinite && duration > 0 ? duration : 1
-                let leading = 40.0, available = max(1, Double(size.width) - leading)
+                let leading = 34.0, available = max(1, Double(size.width) - leading)
                 for (row, label) in ["画面", "音轨", "文字"].enumerated() {
-                    let y = Double(row) * 29
-                    context.draw(Text(label).font(.caption).foregroundColor(.black), at: CGPoint(x: 17, y: y + 12))
-                    context.fill(Path(CGRect(x: leading, y: y, width: available, height: 23)), with: .color(.black.opacity(0.06)))
+                    let y = Double(row) * 22
+                    context.draw(Text(label).font(.caption2).foregroundColor(.black), at: CGPoint(x: 15, y: y + 9))
+                    context.fill(Path(CGRect(x: leading, y: y, width: available, height: 18)), with: .color(.black.opacity(0.06)))
                 }
                 func block(_ start: Double, _ length: Double, _ row: Int, _ color: Color, _ label: String) {
                     guard start.isFinite, length.isFinite, length > 0 else { return }
                     let begin = max(0, min(total, start)), end = max(begin, min(total, start + length))
                     guard end > begin else { return }
-                    let rect = CGRect(x: leading + begin / total * available, y: Double(row) * 29 + 1,
-                        width: max(1, (end - begin) / total * available - 1), height: 21)
+                    let rect = CGRect(x: leading + begin / total * available, y: Double(row) * 22 + 1,
+                        width: max(1, (end - begin) / total * available - 1), height: 16)
                     context.fill(Path(roundedRect: rect, cornerRadius: 3), with: .color(color.opacity(0.5)))
                     if rect.width > 45 { context.draw(Text(label).font(.caption2).foregroundColor(.black), at: CGPoint(x: rect.midX, y: rect.midY)) }
                 }
@@ -656,20 +700,21 @@ private extension VideoAudioRole {
                         audio.role == .narration ? .orange : audio.role == .music ? .purple : .green, audio.role.label)
                 }
                 for text in recipe.texts { block(text.start, text.end - text.start, 2, .yellow, "文字") }
-                if let value = player?.currentTime().seconds, value.isFinite {
-                    let x = leading + min(total, max(0, value)) / total * available
-                    var line = Path(); line.move(to: CGPoint(x: x, y: 0)); line.addLine(to: CGPoint(x: x, y: 84))
-                    context.stroke(line, with: .color(.red), lineWidth: 2)
-                }
+            }
+            .overlay(alignment: .topLeading) {
+                VideoPlaybackLine(playback: playback, duration: duration, leading: 34, lineHeight: 62, lineWidth: 2)
+                    .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onEnded { value in
-                guard duration.isFinite, duration > 0, let player else { return }
-                let fraction = Double(min(1, max(0, (value.location.x - 40) / max(1, geometry.size.width - 40))))
-                player.seek(to: CMTime(seconds: fraction * duration, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                guard duration.isFinite, duration > 0 else { return }
+                let fraction = Double(min(1, max(0, (value.location.x - 34) / max(1, geometry.size.width - 34))))
+                playback.seek(to: fraction * duration)
             })
-            .overlay(alignment: .bottomTrailing) { Text(String(format: "%.2f 秒", duration.isFinite ? duration : 0)).font(.caption2).foregroundStyle(.black) }
-        }.accessibilityLabel("视频多轨时间线")
+            .overlay(alignment: .bottomTrailing) {
+                Text(String(format: "%.2f 秒", duration.isFinite ? duration : 0)).font(.caption2).foregroundStyle(.black)
+            }
+            .accessibilityLabel("视频多轨时间线")
         }
     }
 }
