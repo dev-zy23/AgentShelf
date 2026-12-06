@@ -255,39 +255,7 @@ public actor CreativeAgentService {
     private func validatedVideoProject(id:String,project:CreativeProject,expectedRevision:Int?=nil)async throws->MediaProject {
         let video=try await library.project(id:id)
         if let expectedRevision,video.revision != expectedRevision{throw MediaError.conflict}
-        guard video.kind == .video,video.revision>0,video.revision<Int.max,
-              !video.title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,video.title.utf8.count<=1024,
-              video.createdAt.timeIntervalSince1970.isFinite,video.updatedAt.timeIntervalSince1970.isFinite else{throw AgentServiceError.invalidArguments("目标必须是有效的视频配方项目。")}
-        let recipe=try video.decodeRecipe(VideoRecipe.self);try recipe.validate()
-        guard try MediaJSON(recipe)==video.recipe,Set(video.assetIDs)==Set(recipe.assetIDs),video.assetIDs.count==Set(video.assetIDs).count,
-              Set(recipe.assetIDs).isSubset(of:Set(project.assetIDs)) else{throw AgentServiceError.invalidArguments("视频配方含未知字段、不一致的原件引用，或使用了创作项目之外的素材。")}
-        let all=try await library.listAssets(),byID=Dictionary(uniqueKeysWithValues:all.map{($0.id,$0)})
-        func source(_ id:String)throws->MediaAsset {
-            guard let asset=byID[id] else{throw VideoRenderError.missingAsset(id)};return asset
-        }
-        func duration(_ asset:MediaAsset,start:Double,end:Double?)throws->Double {
-            guard let available=asset.duration,available.isFinite,available>0,start<available,(end ?? available)<=available+0.001 else{throw AgentServiceError.invalidArguments("视频配方的截取范围超过原件真实时长。")}
-            return (end ?? available)-start
-        }
-        var timelineDuration=0.0
-        for clip in recipe.clips {
-            try Task.checkCancellation()
-            let asset=try source(clip.assetID)
-            guard asset.kind == .video else{throw AgentServiceError.invalidArguments("画面片段必须引用视频原件。")}
-            _ = try await library.assetURL(id:asset.id)
-            timelineDuration += try duration(asset,start:clip.trimStart,end:clip.trimEnd)/clip.speed
-        }
-        guard timelineDuration.isFinite,timelineDuration>0,timelineDuration<=86_400 else{throw VideoRenderError.invalidRecipe("时间线超过可处理范围。")}
-        for clip in recipe.audioClips {
-            try Task.checkCancellation()
-            let asset=try source(clip.assetID)
-            guard asset.kind == .audio || asset.kind == .video,clip.start<timelineDuration else{throw AgentServiceError.invalidArguments("独立音轨必须引用带声音的音视频原件，且起点位于时间线内。")}
-            _ = try duration(asset,start:clip.trimStart,end:clip.trimEnd)
-            let url=try await library.assetURL(id:asset.id)
-            let media=AVURLAsset(url:url)
-            let tracks=try await media.loadTracks(withMediaType:.audio)
-            guard !tracks.isEmpty else{throw AgentServiceError.invalidArguments("独立音轨引用的原件没有可读取的声音轨道。")}
-        }
+        _ = try await MediaAgentValidation.validateVideo(video,project:project,library:library)
         guard try await library.project(id:id)==video else{throw MediaError.conflict}
         return video
     }

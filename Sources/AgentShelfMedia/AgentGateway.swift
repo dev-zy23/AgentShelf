@@ -7,6 +7,7 @@ public struct AgentFailure: Error, Codable, Sendable, LocalizedError {
     public let result: MediaJSON?
     public var errorDescription: String? { message }
     public init(_ error: Error) {
+        if let failure = error as? AgentFailure { self = failure; return }
         var result: MediaJSON?
         let code: String
         switch error {
@@ -14,6 +15,7 @@ public struct AgentFailure: Error, Codable, Sendable, LocalizedError {
         case let error as AgentServiceError:
             code = error.code
             if case .partialFailure(_, let value) = error { result = value }
+        case let error as MediaEditingAgentError: code = error.code
         case let error as MediaError:
             switch error {
             case .invalid: code = "invalid_arguments"
@@ -34,13 +36,23 @@ public actor AgentGateway {
     private let service: CreativeAgentService
     private let exchange: AgentExchangeService
     private let usage: AgentUsageStore
+    private let editing: MediaEditingAgentService
+    private let rendering: MediaRenderAgentService
     public private(set) var lastUsageRecordingError: String?
-    public init(service: CreativeAgentService = CreativeAgentService(), exchange: AgentExchangeService = AgentExchangeService(),
-                usage: AgentUsageStore = AgentUsageStore()) {
-        self.service = service; self.exchange = exchange; self.usage = usage
+    public init(service: CreativeAgentService = CreativeAgentService(), exchange: AgentExchangeService? = nil,
+                usage: AgentUsageStore? = nil, editing: MediaEditingAgentService? = nil,
+                rendering: MediaRenderAgentService? = nil) {
+        self.service = service
+        self.exchange = exchange ?? AgentExchangeService(library: service.library, projects: service.projects,
+            publications: service.publications, directory: service.directory)
+        self.usage = usage ?? AgentUsageStore(directory: service.directory.deletingLastPathComponent().appendingPathComponent("AgentUsage"))
+        self.editing = editing ?? MediaEditingAgentService(library: service.library, projects: service.projects,
+            publications: service.publications, directory: service.directory)
+        self.rendering = rendering ?? MediaRenderAgentService(library: service.library, projects: service.projects,
+            publications: service.publications, directory: service.directory)
     }
     public nonisolated static func tools() -> [AgentToolDefinition] {
-        (CreativeAgentService.tools() + AgentExchangeService.tools()).sorted { $0.name < $1.name }
+        (CreativeAgentService.tools() + AgentExchangeService.tools() + MediaEditingAgentService.tools() + MediaRenderAgentService.tools()).sorted { $0.name < $1.name }
     }
     public func invoke(_ name: String, arguments: MediaJSON, transport: String) async throws -> MediaJSON {
         guard ["cli", "mcp", "gui"].contains(transport) else { throw AgentServiceError.invalidArguments("调用来源需要 cli、mcp 或 gui。") }
@@ -51,6 +63,10 @@ public actor AgentGateway {
             var result: MediaJSON
             if AgentExchangeService.tools().contains(where: { $0.name == name }) {
                 result = try await exchange.invoke(name, arguments: arguments)
+            } else if MediaEditingAgentService.tools().contains(where: { $0.name == name }) {
+                result = try await editing.invoke(name, arguments: arguments)
+            } else if MediaRenderAgentService.tools().contains(where: { $0.name == name }) {
+                result = try await rendering.invoke(name, arguments: arguments)
             } else { result = try await service.invoke(name, arguments: arguments) }
             if name == "get_capabilities", case .object(var capabilities) = result {
                 capabilities["tools"] = try MediaJSON(Self.tools())

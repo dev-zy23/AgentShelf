@@ -1,6 +1,6 @@
 # Agent 接口与本机使用记录
 
-AgentShelf 0.2.3，2026-12-06。创作项目的 GUI、CLI 和 MCP 使用同一业务层及本机数据。原件复制入库，不覆盖来源文件；写入使用准确修订号。应用无需保持打开，但 Agent 与应用必须使用同一数据目录。
+AgentShelf 0.2.4，2026-12-06。创作项目的 GUI、CLI 和 MCP 使用同一业务层及本机数据。原件复制入库，不覆盖来源文件；写入使用准确修订号。应用无需保持打开，但 Agent 与应用必须使用同一数据目录。
 
 ## 接入
 
@@ -49,6 +49,16 @@ JSON
 | `import_asset` | `path, project_id, expected_revision`，可选 `idempotency_key` | 复制、SHA256、真实媒体检查、去重、登记并挂到项目；首次视频导入还会准备并关联时间线，返回新项目修订 |
 | `create_video_project` | `project_id, expected_revision`，可选 `title, idempotency_key` | 为已导入视频准备初始时间线；已有合法时间线原样返回，`created` 标识是否新建 |
 | `attach_video_project` | `project_id, expected_revision, video_project_id, video_revision`，可选 `idempotency_key` | 关联已存在的视频剪辑文档，核对准确修订与素材范围；不替换已有关联的其他时间线 |
+| `create_image_project` | `project_id, expected_revision, asset_id`，可选 `title, idempotency_key` | 创建并关联图片精修文档；已有合法映射原样返回 |
+| `get_image_project` | `project_id, asset_id` | 只读获取完整图片配方；未准备时返回 `not_ready` |
+| `update_image_project` | `project_id, expected_revision, asset_id, image_revision, recipe`，可选 `title, idempotency_key` | 校验并保存完整图片配方，返回新图片修订 |
+| `get_video_project` | `project_id` | 只读获取已关联的视频时间线与完整配方 |
+| `update_video_project` | `project_id, expected_revision, video_revision, recipe`，可选 `title, idempotency_key` | 修改片段、字幕、音轨和输出参数，返回新时间线修订 |
+| `import_video_subtitles` | `project_id, expected_revision, video_revision, path`，可选 `idempotency_key` | 追加 UTF-8 SRT 为可编辑定时文字，保留已有标题及字幕 |
+| `export_video_subtitles` | `project_id, video_revision` | 返回 SRT 内容与私有副本路径；包含全部定时文字（含标题），不改时间线 |
+| `render_image` | `project_id, expected_revision, asset_id, image_revision, format`，可选 `idempotency_key` | 输出 `png` 或 `jpeg` 新成品并关联创作项目 |
+| `render_video` | `project_id, expected_revision, video_revision`，可选 `idempotency_key` | 合成 MP4（含定时文字与混音），登记成品并关联项目 |
+| `render_video_cover` | `project_id, expected_revision, video_revision, video_artifact_id`，可选 `time, idempotency_key` | 从该时间线准确修订的真实成片截出 PNG，记录帧时间与来源成品 |
 | `list_drafts` | `project_id` | 项目全部平台草稿 |
 | `create_draft` | `project_id, expected_revision, platform, format`，可选 `title, body, idempotency_key` | 新草稿及更新后的项目；保留其他平台草稿 |
 | `get_draft` | `draft_id` | 当前文案、素材顺序、封面和草稿修订 |
@@ -115,6 +125,31 @@ JSON
 独立 `media create --asset ID` 保留创建库内剪辑文档的用途，不隐式猜测所属创作项目。若需同时关联，指定 `--project 项目ID --project-revision N`；这两个参数必须成对提供。高级配方可继续使用 `media show/update` 核对后修改；不要绕过修订检查直接写 JSON 存储文件。
 
 应用在目录改变、回到前台或切换工作页时检查外部保存。安全时自动重新读取，保留当前项目、页签和素材选择；有未保存输入、录音、渲染或字幕处理时先提示存在更新，待保存和处理完成后再读取，也可使用“读取 Agent 更新”。
+
+## 图片与视频编辑流程
+
+图片：`import_asset` → `create_image_project`（若已有配方会复用）→ `get_image_project` → 修改返回的完整 `image_project.recipe` → `update_image_project` → `render_image`。
+
+视频：`import_asset` → `get_video_project` → 修改完整 `video_project.recipe` → `update_video_project` → 按需 `import_video_subtitles` → `render_video` → `render_video_cover`。历史未关联项目先调用创建／关联工具。
+
+更新配方时提交整个 recipe 对象，保留本次没有修改的字段；缺少必需字段、未知字段、越界数值、包外素材或不匹配修订都会被拒绝。不要从零手写一个只含亮度或截取时间的简化配方，也不要根据应用版本猜字段。图片和视频子文档分别维护修订，`expected_revision` 仍指创作项目；返回值的 `image_project.revision` / `video_project.revision` 用于下一次修改和渲染。
+
+| 需求 | 完整配方中的主要字段与单位 |
+| --- | --- |
+| 图片光感与颜色 | `adjustments` 中曝光、亮度、高光、阴影、白平衡、饱和度等；`autoEnhance` 可选自动增强 |
+| 图片构图 | `crop` 使用 0–1 归一化矩形；`quarterTurns` 为 90° 转数，`flipHorizontal/flipVertical` 为翻转 |
+| 图片局部调整 | `localEdits` 的椭圆／多边形蒙版、羽化、局部调整、模糊、仿制取样；复用系统渲染器及原件坐标 |
+| 图片文字 | `textLayers` 的内容、字体、颜色、对齐和归一化位置；`fontSize` 是画布宽度的比例，区别于视频文字像素字号 |
+| 视频片段 | `clips` 数组顺序决定播放顺序；`trimStart/trimEnd` 为源视频秒数，`speed` 为速度倍率；可增删、复制新元素 ID、分割和重排 |
+| 视频画面 | 片段的 `rotation`、归一化 `crop`、`contentMode`；全局 `width/height/frameRate` 为输出像素和帧率 |
+| 视频声音 | 片段的 `originalVolume/fadeIn/fadeOut`；`audioClips` 可添加旁白、环境音、音乐，指定时间、截取、音量和淡化；全局 duck 字段控制旁白期间压低配乐／原声 |
+| 视频文字与字幕 | `texts` 的显示起止秒数、内容、字号、颜色、背景、对齐和归一化位置；SRT 追加工具不会清掉手工标题 |
+
+`render_*` 使用私有新临时目录，成功后登记不可变成品，不接受任意输出路径。返回 `artifact`、可读取的 `path`、`attached`、`source_revision`、`source_snapshot`（配方摘要及来源文件摘要）和 `source_is_current`。渲染期间配方变更时，旧修订成品仍可保留，但明确标为不是当前修订；不要把它当作新修改已经导出。新 Agent 渲染接口跨进程只运行一个重型任务，忙时明确返回 `operation_in_progress`。
+
+成品不会自动替换发布草稿里的视频、图片顺序或封面。确认渲染结果后，用 `update_draft` 选择返回的 artifact ID，再 `export_package`。精修图片可直接作为视频草稿封面；`export_video_subtitles` 的 SRT 可通过 `add_artifact(role:subtitle)` 保存为项目附件，随后随视频素材包一起导出。
+
+当前 Agent 入口覆盖系统渲染器已有的图片处理、视频时间线和混音；麦克风录音及可选本机识别引擎的配置仍在 App 中操作。SRT 导出不保留字体、颜色和位置，也不能从已经烧录进画面的文字反推字幕。
 
 ## 修订、重试与失败
 

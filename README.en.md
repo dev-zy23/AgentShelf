@@ -5,17 +5,17 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">Create locally. Edit your website. Work with your agent.</p>
-<p align="center"><strong>0.2.3 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.2.4 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 
 AgentShelf is a native Mac workspace for creative projects, direct website editing and saved agent conversations. Keep images, video clips and social copy in one local project; edit a website from GitHub or a local folder; and hand revision-checked work to an agent through the shared CLI. The current interface is in Simplified Chinese.
 
-**0.2.3**: importing a first video through an Agent also prepares and links an editable timeline. New tools create or attach video documents; the app discovers external updates and refreshes when local editing is safe, preserving existing cuts.
+**0.2.4**: Agents can read and edit complete image recipes, video timelines, captions and audio tracks, then render PNG/JPEG/MP4 and covers with pinned source revisions. Includes the 0.2.3 first-video association and safe external-refresh fixes.
 
 ## Features
 
 - **Shared creative projects**: collect local media, switch between the three tabs and reuse originals or rendered artifacts. Original files, editable recipes and exported results are stored separately. Revision checks protect GUI and Agent edits from silently overwriting each other.
-- **Agent collaboration**: 18 shared tools through local stdio MCP and JSON CLI. Import originals into a project, create or attach video timelines, return edited media/covers/SRT, edit platform drafts, export publishing materials or editable projects, and reload Agent changes. The workspace menu provides connection configuration and local interface usage statistics. See the [interface contract and usage record](docs/agent-interfaces.md) (Chinese).
+- **Agent collaboration**: 28 shared tools through local stdio MCP and JSON CLI. Import originals, create/edit/render image and video documents, import/export SRT, return edited media/covers, edit platform drafts and export packages. The workspace menu provides connection configuration and local interface usage statistics. See the [interface contract and usage record](docs/agent-interfaces.md) (Chinese).
 - **Image processing**: exposure, brightness, white balance, highlights/shadows, color and sharpness; presets, original comparison, crop/rotate, local selections, blur, clone repair and text layers. Recipes support autosave and undo; PNG/JPEG exports preserve the imported originals.
 - **Video processing**: order, trim, split, change speed, crop and rotate multiple clips. Add timed titles/captions, narration, ambience and music; adjust gains and fades, and lower music during narration. Record or import narration, generate a composed preview, and export MP4 and a cover image.
 - **Subtitles**: import SRT as additional editable timed text and export timed text to SRT. Optional Chinese recognition uses an explicitly configured local whisper.cpp executable and multilingual model; it is not included or downloaded by the app.
@@ -49,7 +49,7 @@ The script builds for the current Mac's architecture and writes these artifacts 
 | `AgentShelf.app` | Native app, including `Contents/Helpers/agentshelf` |
 | `agentshelf` | Standalone CLI for terminals, scripts and agents |
 | `AgentShelf_AgentShelfWebsite.bundle` | Website resources for the standalone CLI; keep beside the CLI when moving it |
-| `AgentShelf-0.2.3-macOS-<architecture>.zip` | App archive generated with `--zip` |
+| `AgentShelf-0.2.4-macOS-<architecture>.zip` | App archive generated with `--zip` |
 
 Local build artifacts use ad-hoc signing. The script does not perform Developer ID signing or Apple notarization.
 

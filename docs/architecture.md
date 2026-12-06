@@ -1,4 +1,4 @@
-# AgentShelf 0.2.3 架构
+# AgentShelf 0.2.4 架构
 
 2026-12-06。沿用首个公开版本的 Swift、SwiftUI、AppKit、WKWebView 和系统 SQLite，最低支持 macOS 14。主流程是打开 GitHub 分支或本地网站文件夹，呈现网页、直接编辑文字、保存本机草稿，再由用户或 Agent 写回来源并检查发布。0.1.2 采用目录、默认阅读、显式编辑和连续追加，并整理标准快捷键与手动网站加载；现有数据格式、Markdown 上下文导出与网站草稿保持兼容。
 
@@ -147,3 +147,5 @@ outputs/                     本机构建产物，不纳入版本库
 0.2.2 的 Agent 协作沿用本机业务与存储：`CreativeAgentService` 提供项目、素材、平台草稿与成品回接，`AgentExchangeService` 提供冻结快照导出及新副本导入；`AgentGateway` 同时供 GUI、CLI、stdio MCP 使用，统一错误与聚合使用统计。没有网络监听、自动平台发布或新的外部运行时依赖。旧 CreativeProject 文档缺少多草稿／成品／附件字段时按空列表读取，原有主草稿引用继续有效。接口及记录范围见 [agent-interfaces.md](agent-interfaces.md)。
 
 0.2.3 让首次视频原件导入与初始时间线关联在同一次 CreativeProject CAS 中完成；已有剪辑配方不因新增原件而追加或覆盖。`videoProjectID` 继续作为既有单条时间线的关联字段，Agent 与旧 CLI 可显式创建并关联或关联独立文档，双方修订和素材范围均需校验。目录监听只观察元数据目录，原子文件替换事件合并后经统一探测读取；回前台和切换工作页也触发同一探测。有未保存内容、待关联的冲突副本或媒体任务时保留现有编辑并延后，只有发生变化的子文档重新加载。
+
+0.2.4 的 `MediaEditingAgentService` 读写同一图片／视频完整配方，`MediaAgentValidation` 共用类型、数值、原件范围和真实时长校验；`MediaRenderAgentService` 冻结子文档、配方摘要与来源文件摘要，复用现有 ImageRenderer / VideoRenderer，登记带真实来源修订的成品。更新前核对父子修订，子 CAS 已成功后的关联变化返回可恢复回执；新工具共用持久幂等日志，锁只包围短元数据 IO。Agent 渲染通过非阻塞文件租约限制重型任务并发；旧修订产物和未确认关联不会冒充当前草稿已更新。没有新增第三方包、运行时或模型。

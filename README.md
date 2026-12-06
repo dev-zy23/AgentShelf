@@ -5,17 +5,17 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">编辑网页，整理媒体创作，把内容交给 Agent。</p>
-<p align="center"><strong>0.2.3 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.2.4 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center">简体中文 · <a href="README.en.md">English</a></p>
 
 AgentShelf 是一个原生 Mac 网页与媒体创作工具。连接 GitHub 仓库分支，或打开本地网站文件夹，在网页中修改文字并保存草稿；随后自行核对并写回来源，或让 Agent 接手提交和发布。创作项目把图片处理、视频制作与社交文案预览放在一起；菜单栏与问答记录也保留在同一个应用中。当前界面为简体中文。
 
-**0.2.3**：修复 Agent 导入视频后剪辑页仍为空的问题；首个视频自动准备并关联时间线，已有剪辑保持原样。新增创建／关联剪辑项目接口，应用可发现外部更新并在安全时刷新。
+**0.2.4**：Agent 可读取并修改完整图片精修配方、视频片段、字幕与音轨，生成 PNG / JPEG / MP4 和视频封面。成品标明来源修订，继续用于发布草稿与素材包；包含 0.2.3 的首次视频时间线关联和外部自动刷新修复。
 
 ## 功能
 
 - **创作项目**：统一素材与项目选择，图片 / 视频 / 社交媒体三页共用原件和成品；按项目隔离配方与发布文案，支持保存重开和 Agent 交接。
-- **Agent 协作**：18 个共享接口，本机 stdio MCP 与 JSON CLI；按项目导入图片 / 视频 / 音频，创建和关联视频时间线，登记成品 / 封面 / SRT，编辑独立平台草稿，导出发布素材或完整可编辑项目包，并读取 Agent 更新。连接配置与接口使用统计位于创作项目顶部菜单。见[接口与使用记录](docs/agent-interfaces.md)。
+- **Agent 协作**：28 个共享接口，本机 stdio MCP 与 JSON CLI；导入原件，创建和关联图片／视频配方、修改及渲染，导入导出 SRT，登记成品 / 封面，编辑平台草稿并导出素材包或可编辑项目。连接配置与接口使用统计位于创作项目顶部菜单。见[接口与使用记录](docs/agent-interfaces.md)。
 - **视频制作**：多片段排序、截取、分割、变速、画幅裁切旋转；标题和定时字幕；原声、旁白、环境音、音乐的独立音量与淡入淡出，旁白期间压低配乐；麦克风录旁白、MP4 预览与导出、导出封面。
 - **社交预览**：粘贴或导入外部生成的标题、正文、话题，同一项目保存抖音 / 视频号 / 小红书草稿，编排图片 / 视频 / 封面并模拟手机预览，复制文案或导出素材包。无需平台登录，不自动发布。
 
@@ -50,7 +50,7 @@ open outputs/AgentShelf.app
 | `AgentShelf.app` | 原生图形应用，含 `Contents/Helpers/agentshelf` |
 | `agentshelf` | 独立 CLI，供终端、脚本与 Agent 调用 |
 | `AgentShelf_AgentShelfWebsite.bundle` | 独立 CLI 的网页资源；移动 CLI 时应一并保留 |
-| `AgentShelf-0.2.3-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
+| `AgentShelf-0.2.4-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
 
 本地构建产物采用 ad-hoc 签名；脚本不执行 Developer ID 签名或 Apple 公证。
 

@@ -89,7 +89,10 @@ enum MediaCommands {
                 result=try await library.createProject(title:o.values["--title"] ?? asset.displayName,kind:.video,assetIDs:recipe.assetIDs,recipe:recipe)
             } else {throw MediaError.unsupported("声音素材请作为视频配方中的独立音轨使用。")}
             if let association {
-                let shared = gateway ?? AgentGateway(service: CreativeAgentService(library: library, projects: projects))
+                let storeRoot = await projects.directory.deletingLastPathComponent()
+                let shared = gateway ?? AgentGateway(service: CreativeAgentService(library: library, projects: projects,
+                    publications: PublicationStore(directory: storeRoot.appendingPathComponent("PublicationDrafts")),
+                    directory: storeRoot.appendingPathComponent("Agent")))
                 let linked: MediaJSON
                 do {
                     linked = try await shared.invoke("attach_video_project", arguments: .object([
