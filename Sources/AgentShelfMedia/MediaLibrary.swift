@@ -101,7 +101,7 @@ public actor MediaLibrary {
         guard lstat(file.path,&s)==0, s.st_mode & mode_t(S_IFMT)==mode_t(S_IFREG), s.st_size==expectedBytes else { throw MediaError.notFound }
         return file
     }
-    public func importAsset(from source: URL, progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> MediaAsset {
+    public func importAsset(from source: URL, displayName: String? = nil, progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> MediaAsset {
         let temp=try folder("temp").appendingPathComponent(UUID().uuidString+"."+Self.safeExtension(source.pathExtension))
         defer { try? FileManager.default.removeItem(at: temp) }
         let worker=Task.detached(priority: .userInitiated) { try Self.copyAndHash(source: source, to: temp, progress: progress) }
@@ -116,18 +116,18 @@ public actor MediaLibrary {
             let ext=info.ext ?? Self.safeExtension(source.pathExtension)
             let name=copied.hash+"."+ext, target=try folder("originals").appendingPathComponent(name)
             try installImmutable(temp: temp, target: target, hash: copied.hash, bytes: copied.bytes)
-            let value=MediaAsset(kind: info.kind, displayName: String(source.lastPathComponent.prefix(200)),
+            let value=MediaAsset(kind: info.kind, displayName: String((displayName ?? source.lastPathComponent).replacingOccurrences(of: "\0", with: "").prefix(200)),
                 relativePath: "originals/"+name, sha256: copied.hash, byteCount: copied.bytes,
                 width: info.width, height: info.height, duration: info.duration)
             try put(value, id: value.id, folder: "assets"); return value
         }
     }
-    public func artifact(fromAssetID id: String) throws -> MediaArtifact {
+    public func artifact(fromAssetID id: String, reuseExisting: Bool = true, displayName: String? = nil) throws -> MediaArtifact {
         try MediaFiles.withLock(directory: directory) {
             let a=try record(MediaAsset.self, id: id, folder: "assets")
             _ = try checkedFile(a.relativePath, expectedBytes: a.byteCount)
-            if let old=try records(MediaArtifact.self, folder: "artifacts").first(where: { $0.projectID == a.id && $0.projectRevision == 0 }) { return old }
-            let value=MediaArtifact(projectID: a.id, projectRevision: 0, kind: a.kind, displayName: a.displayName,
+            if reuseExisting, let old=try records(MediaArtifact.self, folder: "artifacts").first(where: { $0.projectID == a.id && $0.projectRevision == 0 }) { return old }
+            let value=MediaArtifact(projectID: a.id, projectRevision: 0, kind: a.kind, displayName: String((displayName ?? a.displayName).replacingOccurrences(of: "\0", with: "").prefix(200)),
                 relativePath: a.relativePath, sha256: a.sha256, byteCount: a.byteCount, width: a.width, height: a.height, duration: a.duration)
             try put(value, id: value.id, folder: "artifacts"); return value
         }

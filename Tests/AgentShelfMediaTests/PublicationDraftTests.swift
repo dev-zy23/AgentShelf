@@ -90,7 +90,7 @@ final class PublicationDraftTests: XCTestCase {
         XCTAssertEqual(kept.revision, 1)
     }
 
-    func testAllFourProfilesAllowDraftsWithoutInventedPlatformLimits() async throws {
+    func testAllSixProfilesAllowDraftsWithoutInventedPlatformLimits() async throws {
         let root = try workspace(), store = store(in: root)
         for platform in PublicationPlatform.allCases {
             for format in PublicationFormat.allCases {
@@ -105,7 +105,7 @@ final class PublicationDraftTests: XCTestCase {
             }
         }
         let all = try await store.list()
-        XCTAssertEqual(all.count, 4)
+        XCTAssertEqual(all.count, 6)
     }
 
     func testExportCopiesOrderedFilesAndTextWithoutPrivatePathsOrSourceChanges() async throws {

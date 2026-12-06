@@ -10,6 +10,7 @@ struct AgentShelfCLI {
         do {
             try await run(Array(CommandLine.arguments.dropFirst()))
         } catch {
+            if error is AgentCLIReportedError { exit(1) }
             let message = (error as? LocalizedError)?.errorDescription ?? "操作失败，请检查输入、磁盘空间及目录权限。"
             writeError("错误：\(message)")
             exit(1)
@@ -27,6 +28,8 @@ struct AgentShelfCLI {
         if command == "media" { try await MediaCommands.run(rest); return }
         if command == "content" { try await ContentCommands.run(rest); return }
         if command == "project" { try await CreativeProjectCommands.run(rest); return }
+        if command == "agent" { try await AgentCommands.run(rest); return }
+        if command == "mcp" { try await AgentCommands.mcp(rest); return }
 
         // Validate command and arguments before opening or creating a database.
         let options: ParsedArguments
@@ -267,6 +270,8 @@ struct AgentShelfCLI {
       project --help                 显示共享创作项目命令
       media --help                   显示图片、视频与成品命令
       content --help                 显示社交文案与素材包命令
+      agent --help                   显示 Agent 工具、JSON 调用与使用统计
+      mcp [stdio]                    启动本机 MCP stdio 服务
 
     问答记录：
       add [--file PATH|--stdin|--clipboard] [--title TITLE] [--source URL]

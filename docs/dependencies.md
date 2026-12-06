@@ -7,6 +7,7 @@ AgentShelf 按 GPL-3.0-only 分发。引入第三方包、代码、模型权重�
 | Component / 组件 | License and role / 许可与用途 | Distributed by this project / 分发情况 |
 | --- | --- | --- |
 | AgentShelf media code | GPL-3.0-only; original project implementation / 项目自行实现 | Included source and binary / 包含源码和二进制 |
+| AgentShelf MCP / JSON-RPC stdio adapter | GPL-3.0-only; original implementation against the public protocol / 按公开协议自行实现 | Included; no third-party MCP SDK or server runtime / 不引入第三方 MCP SDK 或服务器运行时 |
 | Swift / Apple system frameworks | Platform SDK/runtime: SwiftUI, AppKit, Core Image, Core Text, ImageIO, AVFoundation, WebKit / macOS 平台要求 | Linked system frameworks, not copied third-party packages / 链接系统框架，不重新打包框架 |
 | SQLite | [Public domain dedication](https://sqlite.org/copyright.html) / 官方公有领域声明 | Uses the macOS system library / 使用系统库 |
 | GitHub CLI | [MIT](https://github.com/cli/cli/blob/trunk/LICENSE); GitHub connection / GitHub 连接 | Not embedded; optional official download or existing installation / 不内嵌，可选安装官方版本 |

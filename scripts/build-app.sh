@@ -157,6 +157,8 @@ open $PRODUCT_NAME.app
 
 创作项目统一导入多张图片、多个视频和声音，内部提供图片处理、视频处理、社交媒体预览三页。图片调整曝光、白平衡、局部与文字；视频支持片段、字幕、多轨混音和 MP4/封面导出；社交文案可编辑并模拟手机预览，不自动发布。原件单独保留，配方与成品使用共享本机库，project/media/content CLI 支持 Agent 交接。可选自动字幕需自行配置本机 whisper-cli 和多语言模型，模型许可单独核查，应用不下载或打包引擎与模型。
 
+创作项目顶部“Agent 协作”提供文案导入、项目包交接、读取 Agent 更新、MCP 连接配置和接口使用情况。本机 MCP 启动命令为 helper 加参数 \`mcp\`；CLI 使用 \`agent list-tools --json\` 查询 Schema，\`agent call TOOL --file request.json --json\` 调用，\`agent usage --json\` 查看本机聚合统计。统计不记录参数、路径或文案，不上传，可停用、清空和导出。完整合同见源码 docs/agent-interfaces.md。
+
 本软件按 GNU GPL v3.0（GPL-3.0-only）分发，许可证全文见 app 内 Contents/Resources/LICENSE.txt。源代码及中英文说明见 https://github.com/dev-zy23/AgentShelf。
 
 要使用支持应用中的“服务 → ${PRODUCT_NAME}：保存选中文字”，可手动将 app 拷贝至 /Applications 或 ~/Applications，再启动应用。服务是否显示取决于来源应用对 macOS 文本服务的支持及系统的服务设置。

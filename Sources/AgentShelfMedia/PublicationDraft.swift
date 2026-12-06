@@ -3,9 +3,11 @@ import Foundation
 import AgentShelfCore
 
 public enum PublicationPlatform: String, Codable, CaseIterable, Sendable, Identifiable {
-    case douyin, xiaohongshu
+    case douyin, xiaohongshu, wechatChannels
     public var id: String { rawValue }
-    public var title: String { self == .douyin ? "抖音" : "小红书" }
+    public var title: String {
+        switch self {case .douyin:return "抖音";case .xiaohongshu:return "小红书";case .wechatChannels:return "视频号"}
+    }
 }
 
 public enum PublicationFormat: String, Codable, CaseIterable, Sendable, Identifiable {
@@ -53,6 +55,27 @@ public struct PublicationDraft: Codable, Sendable, Equatable, Identifiable {
         self.topics = topics; self.orderedImageIDs = orderedImageIDs
         self.videoArtifactID = videoArtifactID; self.coverArtifactID = coverArtifactID
         self.createdAt = createdAt; self.updatedAt = updatedAt ?? createdAt
+    }
+
+    private enum CodingKeys:String,CodingKey,CaseIterable {
+        case schemaVersion,id,revision,platform,format,title,body,topics,orderedImageIDs,videoArtifactID,coverArtifactID,createdAt,updatedAt
+    }
+    private struct AnyKey:CodingKey {
+        let stringValue:String;var intValue:Int?{nil}
+        init?(stringValue:String){self.stringValue=stringValue}
+        init?(intValue:Int){return nil}
+    }
+    public init(from decoder:Decoder)throws {
+        let raw=try decoder.container(keyedBy:AnyKey.self)
+        guard Set(raw.allKeys.map(\.stringValue)).isSubset(of:Set(CodingKeys.allCases.map(\.rawValue))) else{throw PublicationError.invalidDraft}
+        let values=try decoder.container(keyedBy:CodingKeys.self)
+        schemaVersion=try values.decode(Int.self,forKey:.schemaVersion)
+        id=try values.decode(String.self,forKey:.id);revision=try values.decode(Int.self,forKey:.revision)
+        platform=try values.decode(PublicationPlatform.self,forKey:.platform);format=try values.decode(PublicationFormat.self,forKey:.format)
+        title=try values.decode(String.self,forKey:.title);body=try values.decode(String.self,forKey:.body)
+        topics=try values.decode([String].self,forKey:.topics);orderedImageIDs=try values.decode([String].self,forKey:.orderedImageIDs)
+        videoArtifactID=try values.decodeIfPresent(String.self,forKey:.videoArtifactID);coverArtifactID=try values.decodeIfPresent(String.self,forKey:.coverArtifactID)
+        createdAt=try values.decode(Date.self,forKey:.createdAt);updatedAt=try values.decode(Date.self,forKey:.updatedAt)
     }
 
     public var profile: PublicationProfile { PublicationProfile(platform: platform, format: format) }

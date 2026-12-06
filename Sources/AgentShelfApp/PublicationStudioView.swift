@@ -24,6 +24,7 @@ final class PublicationStudioModel: ObservableObject {
     private var started = false
     private var lastSaveError: Error?
     var artifactScope: Set<String>?
+    var artifactIDsScope: Set<String>?
     let library: MediaLibrary
     let store: PublicationStore
 
@@ -49,7 +50,10 @@ final class PublicationStudioModel: ObservableObject {
     }
     func refreshLibrary() async {
         do {
-            let values = try await library.listArtifacts().filter { artifactScope == nil || artifactScope!.contains($0.projectID) }
+            let values = try await library.listArtifacts().filter {
+                (artifactScope == nil && artifactIDsScope == nil) ||
+                artifactScope?.contains($0.projectID) == true || artifactIDsScope?.contains($0.id) == true
+            }
             var urls: [String: URL] = [:]
             for value in values {
                 try Task.checkCancellation()
@@ -70,8 +74,8 @@ final class PublicationStudioModel: ObservableObject {
         catch { errorMessage = error.localizedDescription }
     }
     /// Workspace-owned selection. A failed save never replaces the active text.
-    func selectDraft(id: String) async throws {
-        guard id != draft?.id else { return }
+    func selectDraft(id: String, forceReload: Bool = false) async throws {
+        guard forceReload || id != draft?.id else { return }
         try await preserveBeforeLeaving()
         let selected = try await store.load(id: id)
         started = true; adopt(selected); errorMessage = nil
@@ -241,15 +245,22 @@ struct PublicationStudioView: View {
     private let managesDraftSelection: Bool
     private let importAction: (() -> Void)?
     private let phoneLayoutObserver: (([PublicationPhoneRegion: CGRect]) -> Void)?
+    private let projectDrafts: [PublicationDraft]?
+    private let selectProjectDraft: ((String) -> Void)?
+    private let createProjectDraft: ((PublicationPlatform, PublicationFormat) -> Void)?
 
     init(library: MediaLibrary, store: PublicationStore = PublicationStore()) {
         _model = StateObject(wrappedValue: PublicationStudioModel(library: library, store: store))
         managesDraftSelection = true; importAction = nil; phoneLayoutObserver = nil
+        projectDrafts = nil; selectProjectDraft = nil; createProjectDraft = nil
     }
     init(model: PublicationStudioModel, managesDraftSelection: Bool = true, importAction: (() -> Void)? = nil,
-         phoneLayoutObserver: (([PublicationPhoneRegion: CGRect]) -> Void)? = nil) {
+         phoneLayoutObserver: (([PublicationPhoneRegion: CGRect]) -> Void)? = nil,
+         projectDrafts: [PublicationDraft]? = nil, selectProjectDraft: ((String) -> Void)? = nil,
+         createProjectDraft: ((PublicationPlatform, PublicationFormat) -> Void)? = nil) {
         _model = StateObject(wrappedValue: model); self.managesDraftSelection = managesDraftSelection; self.importAction = importAction
         self.phoneLayoutObserver = phoneLayoutObserver
+        self.projectDrafts = projectDrafts; self.selectProjectDraft = selectProjectDraft; self.createProjectDraft = createProjectDraft
     }
 
     var body: some View {
@@ -299,9 +310,27 @@ struct PublicationStudioView: View {
         .onChange(of: model.draft?.id) { _, _ in selectedImage = 0 }
     }
     private var topBar: some View {
-        HStack(spacing: 10) {
+        StudioAdaptiveToolbar {
             Label("内容工作台", systemImage: "iphone.gen3").font(.headline)
-            Spacer()
+            if let projectDrafts {
+                Picker("项目草稿", selection: Binding(get: { model.draft?.id ?? "" }, set: { selectProjectDraft?($0) })) {
+                    ForEach(projectDrafts) { saved in
+                        let draft = model.draft?.id == saved.id ? model.draft! : saved
+                        Text(draft.profile.title + " · " + String(draft.title.prefix(16))).tag(draft.id)
+                    }
+                }.labelsHidden().frame(width: 210)
+                Menu("新增草稿") {
+                    ForEach(PublicationPlatform.allCases) { platform in
+                        Menu(platform.title) {
+                            ForEach(PublicationFormat.allCases) { format in
+                                Button(format.title) { createProjectDraft?(platform, format) }
+                            }
+                        }
+                    }
+                }
+            }
+        } trailing: {
+          HStack(spacing: 10) {
             if managesDraftSelection { Button("新草稿", systemImage: "plus") { Task { await model.newDraft() } } }
             if !managesDraftSelection {
                 Button("刷新素材", systemImage: "arrow.clockwise") { Task { await model.refreshLibrary() } }
@@ -310,6 +339,7 @@ struct PublicationStudioView: View {
                 .disabled(model.draft == nil || model.isSaving)
             Button("复制文案", systemImage: "doc.on.doc", action: model.copyText).disabled(model.draft == nil)
             Button("导出素材包", systemImage: "shippingbox") { Task { await model.exportPackage() } }.disabled(model.draft == nil)
+          }
         }.buttonStyle(.bordered).padding(14).disabled(model.isBusy)
     }
     private var compactDraftPicker: some View {
@@ -535,7 +565,7 @@ private struct PublicationPhone: View {
             }.padding(.horizontal, 18).padding(.vertical, 10).phoneRegion(.status)
             HStack {
                 if mode == .detail { Image(systemName: "chevron.left") }
-                Text(isDouyin ? (mode == .feed ? "推荐 · 模拟" : "内容详情 · 模拟") : (mode == .feed ? "发现 · 模拟" : "笔记详情 · 模拟"))
+                Text(previewTitle)
                     .font(.subheadline.bold())
                 Spacer()
                 Image(systemName: "magnifyingglass")
@@ -594,6 +624,13 @@ private struct PublicationPhone: View {
         .onChange(of: draft.orderedImageIDs.count) { _, count in selectedImage = min(selectedImage, max(0, count - 1)) }
     }
     private var topicText: String { draft.topics.map { $0.hasPrefix("#") ? $0 : "#" + $0 }.joined(separator: " ") }
+    private var previewTitle: String {
+        switch draft.platform {
+        case .douyin: return mode == .feed ? "推荐 · 模拟" : "内容详情 · 模拟"
+        case .xiaohongshu: return mode == .feed ? "发现 · 模拟" : "笔记详情 · 模拟"
+        case .wechatChannels: return mode == .feed ? "视频号 · 模拟" : "视频详情 · 模拟"
+        }
+    }
     @ViewBuilder private var media: some View {
         if draft.format == .videoPost {
             PublicationVideo(url: draft.videoArtifactID.flatMap { urls[$0] }, cover: draft.coverArtifactID.flatMap { urls[$0] })

@@ -375,13 +375,13 @@ public actor VideoRenderer {
                     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                         if Task.isCancelled { continuation.resume(throwing: CancellationError()); return }
                         if box.didTimeOut { continuation.resume(throwing: VideoRenderError.timedOut); return }
-                        box.session.exportAsynchronously {
+                        do { try box.startExport {
                             if box.didTimeOut { continuation.resume(throwing: VideoRenderError.timedOut) }
                             else if box.session.status == .completed { continuation.resume() }
                             else if box.session.status == .cancelled { continuation.resume(throwing: CancellationError()) }
                             else { continuation.resume(throwing: VideoRenderError.exportFailed) }
-                        }
-                        if Task.isCancelled || box.didTimeOut { box.session.cancelExport() }
+                        } } catch { continuation.resume(throwing: error); return }
+                        if Task.isCancelled { box.cancel() }
                     }
                 }
                 group.addTask {
@@ -398,15 +398,41 @@ public actor VideoRenderer {
                 defer { group.cancelAll() }
                 _ = try await group.next()
             }
-        } onCancel: { box.session.cancelExport() }
+        } onCancel: { box.cancel() }
     }
 }
 
 private final class VideoExportSessionBox: @unchecked Sendable {
     let session: AVAssetExportSession
-    private let lock = NSLock()
+    private let lock = NSRecursiveLock()
     private var expired = false
+    private var cancelled = false
+    private var started = false
     init(_ session: AVAssetExportSession) { self.session = session }
     var didTimeOut: Bool { lock.lock(); defer { lock.unlock() }; return expired }
-    func timeOut() { lock.lock(); expired = true; lock.unlock(); session.cancelExport() }
+    // AVFoundation cannot start a session already cancelled before its first export.
+    // Serialize startup with cancellation; a pre-start cancellation only sets a flag.
+    func startExport(completion: @escaping @Sendable () -> Void) throws {
+        lock.lock(); defer { lock.unlock() }
+        if expired { throw VideoRenderError.timedOut }
+        if cancelled { throw CancellationError() }
+        guard !started else { throw VideoRenderError.exportFailed }
+        started = true
+        session.exportAsynchronously(completionHandler: completion)
+    }
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let shouldCancel = started
+        lock.unlock()
+        // cancelExport may invoke the completion handler synchronously.
+        if shouldCancel { session.cancelExport() }
+    }
+    func timeOut() {
+        lock.lock()
+        expired = true
+        let shouldCancel = started
+        lock.unlock()
+        if shouldCancel { session.cancelExport() }
+    }
 }

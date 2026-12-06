@@ -23,6 +23,7 @@ let package = Package(
         .executableTarget(name: "AgentShelfApp", dependencies: ["AgentShelfCore", "AgentShelfGitHub", "AgentShelfWebsite", "AgentShelfMedia"], resources: [.process("Resources")], linkerSettings: [.linkedFramework("AVKit")]),
         .executableTarget(name: "AgentShelfCLI", dependencies: ["AgentShelfCore", "AgentShelfGitHub", "AgentShelfWebsite", "AgentShelfMedia"]),
         .testTarget(name: "AgentShelfCoreTests", dependencies: ["AgentShelfCore"]),
+        .testTarget(name: "AgentShelfCLITests", dependencies: ["AgentShelfCLI", "AgentShelfMedia"]),
         .testTarget(name: "AgentShelfMediaTests", dependencies: ["AgentShelfMedia"]),
         .testTarget(name: "AgentShelfGitHubTests", dependencies: ["AgentShelfGitHub"]),
         .testTarget(name: "AgentShelfAppTests", dependencies: ["AgentShelfApp"]),

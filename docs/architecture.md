@@ -1,4 +1,4 @@
-# AgentShelf 0.2.1 架构
+# AgentShelf 0.2.2 架构
 
 2026-12-06。沿用首个公开版本的 Swift、SwiftUI、AppKit、WKWebView 和系统 SQLite，最低支持 macOS 14。主流程是打开 GitHub 分支或本地网站文件夹，呈现网页、直接编辑文字、保存本机草稿，再由用户或 Agent 写回来源并检查发布。0.1.2 采用目录、默认阅读、显式编辑和连续追加，并整理标准快捷键与手动网站加载；现有数据格式、Markdown 上下文导出与网站草稿保持兼容。
 
@@ -143,3 +143,5 @@ outputs/                     本机构建产物，不纳入版本库
 媒体功能的共享素材、参数化编辑与渲染职责见 [media-architecture.md](media-architecture.md)。0.2.0 接入共享创作项目及三页媒体工作区，沿用现有网页与问答存储。
 
 创作界面统一采用 `StudioWorkspaceFrame`：头部按固有高度固定在顶部，内容区占据剩余可用空间；空状态和有素材状态使用相同容器。`StudioAdaptiveToolbar` 统一靠左与窄栏换行，不能依赖 `ViewThatFits` 的默认居中。布局回归解析实际几何锚点，同时校验顶部 / 左侧定位及内容填充，不能仅断言元素仍在窗口内。手机预览使用固定 393×852 逻辑画布，外壳和内部内容一起等比缩放，画布之外的标题与平台控件独立排版。
+
+0.2.2 的 Agent 协作沿用本机业务与存储：`CreativeAgentService` 提供项目、素材、平台草稿与成品回接，`AgentExchangeService` 提供冻结快照导出及新副本导入；`AgentGateway` 同时供 GUI、CLI、stdio MCP 使用，统一错误与聚合使用统计。没有网络监听、自动平台发布或新的外部运行时依赖。旧 CreativeProject 文档缺少多草稿／成品／附件字段时按空列表读取，原有主草稿引用继续有效。接口及记录范围见 [agent-interfaces.md](agent-interfaces.md)。

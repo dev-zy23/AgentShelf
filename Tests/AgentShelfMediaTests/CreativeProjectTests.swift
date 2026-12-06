@@ -115,4 +115,36 @@ final class CreativeProjectTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: file(initial, in: directory)), before)
         }
     }
+
+    func testLegacyRecordWithoutNewArraysKeepsPrimaryDraftAndOriginalBytes() async throws {
+        let root=directory(),store=CreativeProjectStore(directory:root),draftID=UUID().uuidString.lowercased()
+        let initial=try await store.createPrepared(CreativeProject(title:"旧项目",publicationDraftID:draftID))
+        let url=file(initial,in:root)
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:Data(contentsOf:url)) as? [String:Any])
+        for key in ["publicationDraftIDs","artifactIDs","attachmentIDs"] {object.removeValue(forKey:key)}
+        let legacy=try JSONSerialization.data(withJSONObject:object,options:.sortedKeys);try legacy.write(to:url)
+        let reopened=try await store.load(id:initial.id)
+        XCTAssertEqual(reopened.publicationDraftID,draftID)
+        XCTAssertEqual(reopened.allPublicationDraftIDs,[draftID])
+        XCTAssertTrue(reopened.artifactIDs.isEmpty);XCTAssertTrue(reopened.attachmentIDs.isEmpty)
+        XCTAssertEqual(try Data(contentsOf:url),legacy,"Reading must not migrate or rewrite old user data")
+        var changed=reopened;changed.title="新名称"
+        let saved=try await store.save(changed,expectedRevision:reopened.revision)
+        XCTAssertEqual(saved.allPublicationDraftIDs,[draftID]);XCTAssertEqual(saved.publicationDraftID,draftID)
+    }
+
+    func testPreparedProjectPublishesAllLinksOnceAndNeverReplacesExistingID() async throws {
+        let root=directory(),store=CreativeProjectStore(directory:root)
+        let draft=UUID().uuidString.lowercased(),otherDraft=UUID().uuidString.lowercased()
+        let artifact=UUID().uuidString,attachment=UUID().uuidString.lowercased()
+        let value=CreativeProject(title:"一次关联完整图谱",publicationDraftID:draft,publicationDraftIDs:[otherDraft,draft],artifactIDs:[artifact,artifact],attachmentIDs:[attachment])
+        let created=try await store.createPrepared(value)
+        XCTAssertEqual(created.revision,1);XCTAssertEqual(created.allPublicationDraftIDs,[draft,otherDraft])
+        XCTAssertEqual(created.artifactIDs,[artifact]);XCTAssertEqual(created.attachmentIDs,[attachment])
+        let before=try Data(contentsOf:file(created,in:root))
+        var replacement=value;replacement.title="不可覆盖"
+        do {_ = try await store.createPrepared(replacement);XCTFail("Explicit creation must not replace an existing project")}
+        catch {XCTAssertEqual(error as? MediaError,.conflict)}
+        XCTAssertEqual(try Data(contentsOf:file(created,in:root)),before)
+    }
 }
