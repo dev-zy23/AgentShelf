@@ -358,7 +358,28 @@ final class GitHubWebsiteSourceTests: XCTestCase {
         let server = try server()
         try configure(server, ["putSleep": 10])
         let updated = original.replacingOccurrences(of: "原始标题", with: "新标题")
-        do { _ = try await source(server, timeout: 0.8).save(content: updated, expectedRevision: server.revision, message: "docs: update title"); XCTFail("Expected uncertain timeout") }
+        // The total budget includes account/head/content preflight processes.
+        // Give those normal local requests room under a busy full-suite run,
+        // while the ten-second PUT response still exceeds the shared deadline.
+        let adapter = source(server, timeout: 3)
+        let saving = Task { try await adapter.save(content: updated, expectedRevision: server.revision, message: "docs: update title") }
+        defer { saving.cancel() }
+        let startupDeadline = ProcessInfo.processInfo.systemUptime + 5
+        var began = false
+        while ProcessInfo.processInfo.systemUptime < startupDeadline {
+            // The fixture atomically publishes this durable record only after
+            // it has opened the private input and entered the actual PUT.
+            if try requests(server).contains(where: { $0["method"] as? String == "PUT" }) { began = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard began else {
+            saving.cancel()
+            _ = try? await saving.value
+            XCTFail("The timeout fixture never reached its PUT-start barrier; preflight exhausted the test budget")
+            return
+        }
+        XCTAssertEqual(try requests(server).filter { $0["method"] as? String == "PUT" }.count, 1)
+        do { _ = try await saving.value; XCTFail("Expected uncertain timeout after PUT started") }
         catch { XCTAssertEqual(error as? WebsiteSourceError, .unconfirmedSave) }
         XCTAssertEqual(try requests(server).filter { $0["method"] as? String == "PUT" }.count, 1)
     }

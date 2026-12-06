@@ -128,7 +128,10 @@ final class ShelfAppDelegate: NSObject, NSApplicationDelegate {
         guard AppCoordinator.shared.confirmTermination() else { return .terminateCancel }
         guard let browser = AppCoordinator.shared.model?.githubBrowser else { return .terminateNow }
         Task {
-            do { try await AppCoordinator.shared.model?.websiteEditor.prepareForTermination() }
+            do {
+                try await AppCoordinator.shared.model?.creativeWorkspace.prepareForTermination()
+                try await AppCoordinator.shared.model?.websiteEditor.prepareForTermination()
+            }
             catch {
                 AppCoordinator.shared.model?.errorMessage = error.localizedDescription
                 sender.reply(toApplicationShouldTerminate: false)

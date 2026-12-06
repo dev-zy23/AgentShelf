@@ -24,6 +24,9 @@ struct AgentShelfCLI {
         let rest = Array(args.dropFirst())
         if command == "github" { try await github(rest); return }
         if command == "website" { try await WebsiteCommands.run(rest); return }
+        if command == "media" { try await MediaCommands.run(rest); return }
+        if command == "content" { try await ContentCommands.run(rest); return }
+        if command == "project" { try await CreativeProjectCommands.run(rest); return }
 
         // Validate command and arguments before opening or creating a database.
         let options: ParsedArguments
@@ -247,7 +250,7 @@ struct AgentShelfCLI {
     private struct ConnectionOutput: Encodable { let isConnected: Bool; let message: String }
 
     private static let help = """
-    \(ProductInfo.name) \(ProductInfo.version) — 本机问答记录与 GitHub commit 查看
+    \(ProductInfo.name) \(ProductInfo.version) — 网页、媒体编辑与本机问答记录
 
     用法：agentshelf [--database PATH] COMMAND [OPTIONS]
       --help                         显示帮助
@@ -261,6 +264,9 @@ struct AgentShelfCLI {
       website submit ID [--message 'docs: update website copy'] [--json]
       website status ID [--json]
       website --help                 显示网站草稿命令说明
+      project --help                 显示共享创作项目命令
+      media --help                   显示图片、视频与成品命令
+      content --help                 显示社交文案与素材包命令
 
     问答记录：
       add [--file PATH|--stdin|--clipboard] [--title TITLE] [--source URL]

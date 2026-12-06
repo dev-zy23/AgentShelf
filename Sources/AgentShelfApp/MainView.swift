@@ -47,44 +47,12 @@ struct MainView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
-            VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    Image(systemName: "tray.full.fill").font(.title).foregroundStyle(.tint)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(ProductInfo.name).font(.headline)
-                        Text(model.section == .notes ? "收藏 Agent 的有用内容" : "在网页里直接改文字").font(.caption).foregroundStyle(.black)
-                    }
-                    Spacer()
-                }.padding(.horizontal, 18).padding(.vertical, 24)
-                List(selection: sectionSelection) {
-                    ForEach(ShelfSection.allCases) { section in
-                        Label(section.title, systemImage: section.icon).padding(.vertical, 6).tag(section)
-                    }
-                }.listStyle(.sidebar)
-                VStack(alignment: .leading, spacing: 10) {
-                    if model.section == .notes {
-                        Label("问答仅保存在这台 Mac", systemImage: "internaldrive").font(.caption).foregroundStyle(.black)
-                    } else {
-                        Label("先保存草稿，再提交或交给 Agent", systemImage: "internaldrive").font(.caption).foregroundStyle(.black)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
-            }
-            .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 260)
-        } content: {
-            if model.section == .notes { notesList }
-            else { WebsiteSourceView(browser: model.githubBrowser, editor: model.websiteEditor) }
-        } detail: {
-            if model.section == .notes {
-                if let note = model.current {
-                    NoteDetailView(model: model, note: note, dirty: $dirty).id("\(note.id)-\(editorRevision)")
-                } else if model.noteLoading { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
-                else { NoteCollectionEmptyState(title: "留住值得再看的内容", message: "复制 Agent 的回答、代码或网页文字，再点“粘贴收藏”。从中间目录选择收藏，在这里阅读和追加。") }
-            } else {
-                WebsiteCanvasView(editor: model.websiteEditor, browser: model.githubBrowser, isFullscreen: fullscreen.isPresented,
-                    fullscreenTransitioning: fullscreen.isTransitioning || preparingFullscreen,
-                    enterFullscreen: showFullscreenWebsite, exitFullscreen: fullscreen.exit)
-            }
+        Group {
+            if model.section == .studio {
+                NavigationSplitView { sidebar } detail: {
+                    CreativeWorkspaceView(model: model.creativeWorkspace)
+                }
+            } else { standardNavigation }
         }
         .navigationTitle(model.section.title)
         .background(WindowGuardReader(fullscreen: fullscreen))
@@ -140,6 +108,56 @@ struct MainView: View {
             }
             Button("取消", role: .cancel) { deletingNoteID = nil }
         } message: { Text("删除后无法撤销，可先从“更多”导出 Markdown。") }
+    }
+
+    private var sidebar: some View {
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Image(systemName: "tray.full.fill").font(.title).foregroundStyle(.tint)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(ProductInfo.name).font(.headline)
+                        Text(model.section.subtitle).font(.caption).foregroundStyle(.black)
+                    }
+                    Spacer()
+                }.padding(.horizontal, 18).padding(.vertical, 24)
+                List(selection: sectionSelection) {
+                    ForEach(ShelfSection.allCases) { section in
+                        Label(section.title, systemImage: section.icon).padding(.vertical, 6).tag(section)
+                    }
+                }.listStyle(.sidebar)
+                VStack(alignment: .leading, spacing: 10) {
+                    if model.section == .notes {
+                        Label("问答仅保存在这台 Mac", systemImage: "internaldrive").font(.caption).foregroundStyle(.black)
+                    } else if model.section == .studio {
+                        Label("原件保留，成品供其他功能选用", systemImage: "photo.stack")
+                            .font(.caption).foregroundStyle(.black)
+                    } else {
+                        Label("先保存草稿，再提交或交给 Agent", systemImage: "internaldrive").font(.caption).foregroundStyle(.black)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
+            }
+            .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 260)
+    }
+
+    private var standardNavigation: some View {
+        NavigationSplitView {
+            sidebar
+        } content: {
+            if model.section == .notes { notesList }
+            else if model.section == .github { WebsiteSourceView(browser: model.githubBrowser, editor: model.websiteEditor) }
+            else { EmptyView() }
+        } detail: {
+            if model.section == .notes {
+                if let note = model.current {
+                    NoteDetailView(model: model, note: note, dirty: $dirty).id("\(note.id)-\(editorRevision)")
+                } else if model.noteLoading { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+                else { NoteCollectionEmptyState(title: "留住值得再看的内容", message: "复制 Agent 的回答、代码或网页文字，再点“粘贴收藏”。从中间目录选择收藏，在这里阅读和追加。") }
+            } else {
+                WebsiteCanvasView(editor: model.websiteEditor, browser: model.githubBrowser, isFullscreen: fullscreen.isPresented,
+                    fullscreenTransitioning: fullscreen.isTransitioning || preparingFullscreen,
+                    enterFullscreen: showFullscreenWebsite, exitFullscreen: fullscreen.exit)
+            }
+        }
     }
 
     private var notesList: some View {

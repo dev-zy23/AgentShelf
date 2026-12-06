@@ -104,6 +104,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>$PRODUCT_NAME</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>NSMicrophoneUsageDescription</key><string>录制视频项目的旁白，声音仅保存在本机素材库。</string>
   <key>CFBundleShortVersionString</key><string>$PRODUCT_VERSION</string>
   <key>CFBundleVersion</key><string>$PRODUCT_VERSION</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
@@ -152,7 +153,9 @@ open $PRODUCT_NAME.app
 
 可复用命令行已登录的 gh 账号；首次登录显示设备码并打开官方授权页。编辑后可用“下一步 → 保存并复制给 Agent”交接，或自己核对文字改动后提交。GitHub 创建文案提交，本地文件夹只保存正式内容，后续 Git 与部署按项目设置继续处理。提交成功和网站发布分开显示，“刷新网站”保留未提交草稿。
 
-当前支持采用 schemaVersion/site.navigation/pages 文案结构、带适配标记的 content.json 静态网站，GitHub 和本地目录共用编辑器。其他内容结构需要适配。内置 Agent CLI 位于 app 的 Contents/Helpers/agentshelf；也可使用本目录 agentshelf，运行 \`website --help\` 查看草稿、提交和发布检查命令。
+当前支持现成 HTML/CSS/JavaScript 静态网站的通用文案与设计编辑，并保留 schema 1 content.json 模板适配；GitHub 与本地目录共用编辑器。需要构建或服务器的网站先由项目生成静态产物。内置 Agent CLI 位于 app 的 Contents/Helpers/agentshelf；也可使用本目录 agentshelf，运行 \`website --help\` 查看草稿、提交和发布检查命令。
+
+创作项目统一导入多张图片、多个视频和声音，内部提供图片处理、视频处理、社交媒体预览三页。图片调整曝光、白平衡、局部与文字；视频支持片段、字幕、多轨混音和 MP4/封面导出；社交文案可编辑并模拟手机预览，不自动发布。原件单独保留，配方与成品使用共享本机库，project/media/content CLI 支持 Agent 交接。可选自动字幕需自行配置本机 whisper-cli 和多语言模型，模型许可单独核查，应用不下载或打包引擎与模型。
 
 本软件按 GNU GPL v3.0（GPL-3.0-only）分发，许可证全文见 app 内 Contents/Resources/LICENSE.txt。源代码及中英文说明见 https://github.com/dev-zy23/AgentShelf。
 

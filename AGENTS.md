@@ -1,6 +1,6 @@
 # Development
 
-The public repository is `dev-zy23/AgentShelf`. The first public release is `0.1.0`. Unless the user explicitly specifies otherwise, every update increments only the patch version, including feature and interaction changes. The previously assigned `0.2.0` was corrected to `0.1.2` at the user's request; continue with `0.1.3`, `0.1.4`, and so on. Do not infer a minor or major bump from scope.
+The public repository is `dev-zy23/AgentShelf`. The first public release is `0.1.0`. Unless the user explicitly specifies otherwise, every update increments only the patch version, including feature and interaction changes. An earlier `0.2.0` was corrected to `0.1.2`. The user explicitly assigned `0.2.0` to the new shared creative workspace on 2026-12-06; subsequent unspecified updates use `0.2.1`, `0.2.2`, and so on. Do not infer a minor or major bump from scope.
 
 Follow `docs/architecture.md` for ordinary changes. New projects and architecture-wide redesigns use `architecture-kickoff` first. Product name, version, and Bundle ID are defined by `ProductInfo`.
 
@@ -19,3 +19,7 @@ Use the installed `agentshelf` CLI, the app's `Contents/Helpers/agentshelf`, or 
 Never replace a draft's base revision with a fresh one to bypass a conflict. Use `website status ID --json` to check the corresponding publication; a GitHub commit alone is not deployment success. For a local folder, submission only saves the content file. Inspect that project's instructions and Git/deployment configuration before continuing with its commit and publishing.
 
 Only perform remote writes when explicitly requested or through the app's submit action. Preserve pending edits and uncertain-write receipts; do not retry writes blindly.
+
+## Open-source dependencies
+
+Use third-party packages, code, redistributable models and assets only with explicit licenses compatible with GPL-3.0-only. Preserve required notices and record provenance. Do not treat a public download or GitHub repository as a license. System frameworks are platform requirements rather than bundled third-party packages; model weights require a separate license check from their inference engine.

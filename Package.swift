@@ -10,6 +10,7 @@ let package = Package(
         .library(name: "AgentShelfCore", targets: ["AgentShelfCore"]),
         .library(name: "AgentShelfGitHub", targets: ["AgentShelfGitHub"]),
         .library(name: "AgentShelfWebsite", targets: ["AgentShelfWebsite"]),
+        .library(name: "AgentShelfMedia", targets: ["AgentShelfMedia"]),
         .executable(name: "AgentShelfApp", targets: ["AgentShelfApp"]),
         .executable(name: "agentshelf", targets: ["AgentShelfCLI"])
     ],
@@ -17,10 +18,12 @@ let package = Package(
         .systemLibrary(name: "CSQLite"),
         .target(name: "AgentShelfCore", dependencies: ["CSQLite"]),
         .target(name: "AgentShelfWebsite", dependencies: ["AgentShelfCore"], resources: [.process("Resources")]),
+        .target(name: "AgentShelfMedia", dependencies: ["AgentShelfCore"]),
         .target(name: "AgentShelfGitHub", dependencies: ["AgentShelfCore", "AgentShelfWebsite"]),
-        .executableTarget(name: "AgentShelfApp", dependencies: ["AgentShelfCore", "AgentShelfGitHub", "AgentShelfWebsite"], resources: [.process("Resources")]),
-        .executableTarget(name: "AgentShelfCLI", dependencies: ["AgentShelfCore", "AgentShelfGitHub", "AgentShelfWebsite"]),
+        .executableTarget(name: "AgentShelfApp", dependencies: ["AgentShelfCore", "AgentShelfGitHub", "AgentShelfWebsite", "AgentShelfMedia"], resources: [.process("Resources")], linkerSettings: [.linkedFramework("AVKit")]),
+        .executableTarget(name: "AgentShelfCLI", dependencies: ["AgentShelfCore", "AgentShelfGitHub", "AgentShelfWebsite", "AgentShelfMedia"]),
         .testTarget(name: "AgentShelfCoreTests", dependencies: ["AgentShelfCore"]),
+        .testTarget(name: "AgentShelfMediaTests", dependencies: ["AgentShelfMedia"]),
         .testTarget(name: "AgentShelfGitHubTests", dependencies: ["AgentShelfGitHub"]),
         .testTarget(name: "AgentShelfAppTests", dependencies: ["AgentShelfApp"]),
         .testTarget(name: "AgentShelfWebsiteTests", dependencies: ["AgentShelfWebsite"])

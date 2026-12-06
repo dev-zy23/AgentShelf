@@ -4,15 +4,21 @@
 
 <h1 align="center">AgentShelf</h1>
 
-<p align="center">在原网页上改文字，把草稿交给 Agent。</p>
-<p align="center"><strong>0.1.10 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center">编辑网页，整理媒体创作，把内容交给 Agent。</p>
+<p align="center"><strong>0.2.0 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center">简体中文 · <a href="README.en.md">English</a></p>
 
-AgentShelf 是一个原生 Mac 网页文案编辑器。连接 GitHub 仓库分支，或打开本地网站文件夹，在网页中修改文字并保存草稿；随后自行核对并写回来源，或让 Agent 接手提交和发布。菜单栏与问答记录也保留在同一个应用中。当前界面为简体中文。
+AgentShelf 是一个原生 Mac 网页与媒体创作工具。连接 GitHub 仓库分支，或打开本地网站文件夹，在网页中修改文字并保存草稿；随后自行核对并写回来源，或让 Agent 接手提交和发布。创作项目把图片处理、视频制作与社交文案预览放在一起；菜单栏与问答记录也保留在同一个应用中。当前界面为简体中文。
 
-**0.1.10 修订**：增加“插入文字”，在页面中点击放置文本框，输入多行文案，再调整样式、位置和宽度；支持删除、撤销、草稿和正式写回。
+**0.2.0 新功能**：增加一个共享「创作项目」入口，内部为图片处理、视频处理、社交媒体预览三页。一个项目可导入多张图片、多个视频或混合素材，逐个编辑并选用成品。
 
 ## 功能
+
+- **创作项目**：统一素材与项目选择，图片 / 视频 / 社交媒体三页共用原件和成品；按项目隔离配方与发布文案，支持保存重开和 Agent 交接。
+- **视频制作**：多片段排序、截取、分割、变速、画幅裁切旋转；标题和定时字幕；原声、旁白、环境音、音乐的独立音量与淡入淡出，旁白期间压低配乐；麦克风录旁白、MP4 预览与导出、导出封面。
+- **社交预览**：粘贴或导入外部生成的标题、正文、话题，编排项目图片 / 视频 / 封面，以抖音或小红书手机样式模拟预览，复制文案或导出文案素材包。无需平台登录，不自动发布。
+
+- **图片精修**：导入本机图片，调整曝光、亮度、白平衡、高光、阴影、饱和度与锐度；温和预设、原图对比、裁剪旋转、局部选区调整 / 模糊 / 取样修补和文字图层。编辑参数支持撤销与自动保存，导出 PNG / JPEG 不覆盖原件或已有文件。
 
 - **在页面里编辑**：双击普通网页中的可见文字，或点击兼容模板的文字框编辑，保留原页面结构；可切换编辑和预览模式。
 - **两种来源**：GitHub 账号、可访问仓库与分支选择，以及本地项目根目录、`public`、`dist`、`build` 或 `out` 静态目录。
@@ -43,7 +49,7 @@ open outputs/AgentShelf.app
 | `AgentShelf.app` | 原生图形应用，含 `Contents/Helpers/agentshelf` |
 | `agentshelf` | 独立 CLI，供终端、脚本与 Agent 调用 |
 | `AgentShelf_AgentShelfWebsite.bundle` | 独立 CLI 的网页资源；移动 CLI 时应一并保留 |
-| `AgentShelf-0.1.10-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
+| `AgentShelf-0.2.0-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
 
 本地构建产物采用 ad-hoc 签名；脚本不执行 Developer ID 签名或 Apple 公证。
 
@@ -116,12 +122,31 @@ printf '%s\n' '保存这段问答内容' | ./outputs/agentshelf add --stdin --ti
 ./outputs/agentshelf --help
 ```
 
+### 创作项目与 Agent
+
+打开 **创作项目 → 新建项目 → 添加图片 / 视频**，可一次选择多份混合素材。在 **图片处理** 页逐张选择图片，先调整整体光感，再按需选择局部区域或添加文字。点击 **保存项目** 保存参数，**导出成品** 生成新文件；**交给 Agent** 复制项目 ID、修订号和 CLI 路径。光感调整不能重建原片没有记录的光线和细节。
+
+```sh
+./outputs/agentshelf project list --json
+./outputs/agentshelf content list --json
+./outputs/agentshelf media import photo.png --json
+./outputs/agentshelf media assets --json
+./outputs/agentshelf media create --asset ASSET_ID --title Photo --json
+./outputs/agentshelf media show PROJECT_ID --json
+./outputs/agentshelf media update PROJECT_ID --revision 1 --file recipe.json --json
+./outputs/agentshelf media render PROJECT_ID --revision 2 --output new-photo.png --json
+```
+
+`recipe.json` 使用 `show` 中完整的 `recipe` 对象；修订冲突需重新核对，不覆盖较新的手工编辑。
+
 ## 数据与账号
 
 | 数据 | 默认位置 |
 | --- | --- |
 | 网站草稿与写回结果 | `~/Library/Application Support/AgentShelf/WebsiteDrafts/` |
 | 网页导入资产 | `~/Library/Application Support/AgentShelf/WebsiteAssets/` |
+| 创作项目和社交文案 | `~/Library/Application Support/AgentShelf/CreativeProjects/` 与 `PublicationDrafts/` |
+| 媒体原件、项目与成品 | `~/Library/Application Support/AgentShelf/MediaLibrary/` |
 | 问答数据库 | `~/Library/Application Support/AgentShelf/notes.sqlite3` |
 | 应用安装的 GitHub CLI | `~/Library/Application Support/AgentShelf/Tools/gh/bin/gh` |
 | 可重建缓存 | `~/Library/Caches/AgentShelf/` |
@@ -146,9 +171,11 @@ swift build
 swift test
 ```
 
-应用、CLI 共用业务模块：`AgentShelfCore` 处理问答与 SQLite，`AgentShelfWebsite` 处理文案、草稿、本地来源和预览适配，`AgentShelfGitHub` 处理认证、GitHub 来源与发布查询。界面使用 SwiftUI、AppKit 和 WKWebView。
+应用、CLI 共用业务模块：`AgentShelfCore` 处理问答与 SQLite，`AgentShelfWebsite` 处理文案、草稿、本地来源和预览适配，`AgentShelfGitHub` 处理认证、GitHub 来源与发布查询，`AgentShelfMedia` 处理共享项目、素材、图片 / 视频配方与渲染、字幕和社交文案。界面使用 SwiftUI、AppKit 和 WKWebView。
 
 应用图标主文件为 [`assets/app-icon-v1.png`](assets/app-icon-v1.png)，打包时由 `scripts/make-icon.swift` 生成标准尺寸和 ICNS。提交修改前请运行相关测试，避免将个人数据、凭据、缓存或构建产物加入版本库。
+
+视频的 **字幕工具** 支持 SRT 导入导出。自动识别需自行配置本机 `whisper-cli` 和支持中文的多语言模型；本应用不分发或下载引擎、模型，不把进程夹具测试视为真实模型识别验收。录制旁白首次使用时需要麦克风授权；本次验收未采集真实麦克风输入。降噪、人声 / 伴奏分离尚未接入。
 
 ## 许可证
 
@@ -157,3 +184,5 @@ swift test
 指向 GitHub 的链接使用随应用打包的官方 GitHub 图形，无需在线加载图标。GitHub 图形与商标归 GitHub, Inc. 所有，不适用本项目代码的 GPL 许可证；适用 [GitHub 图形使用政策](https://docs.github.com/en/site-policy/other-site-policies/github-logo-policy)及[官方品牌指南](https://brand.github.com/foundations/logo)。来源与声明见 [GitHubMarkNotice.txt](Sources/AgentShelfApp/Resources/GitHubMarkNotice.txt)。
 
 Copyright (C) 2026 dev-zy23。
+
+第三方依赖、系统框架与模型许可边界见 [依赖与来源](docs/dependencies.md)。

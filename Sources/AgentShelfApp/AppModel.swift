@@ -2,12 +2,20 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 import AgentShelfCore
+import AgentShelfMedia
 
 enum ShelfSection: String, CaseIterable, Identifiable {
-    case github, notes
+    case github, studio, notes
     var id: String { rawValue }
-    var title: String { self == .notes ? String(localized: "app.notes", bundle: AppResources.bundle) : "网站编辑" }
-    var icon: String { self == .notes ? "text.bubble" : "pencil.and.outline" }
+    var title: String {
+        switch self { case .github: return "网站编辑"; case .studio: return "创作项目"; case .notes: return String(localized: "app.notes", bundle: AppResources.bundle) }
+    }
+    var icon: String {
+        switch self { case .github: return "pencil.and.outline"; case .studio: return "square.stack.3d.up"; case .notes: return "text.bubble" }
+    }
+    var subtitle: String {
+        switch self { case .github: return "在网页里直接改文字"; case .studio: return "图片、视频与社交预览"; case .notes: return "收藏 Agent 的有用内容" }
+    }
 }
 
 struct NoteListRevealRequest: Equatable, Sendable {
@@ -45,6 +53,11 @@ final class AppModel: ObservableObject {
     let store: NoteStore?
     let githubBrowser: GitHubBrowserModel
     let websiteEditor: WebsiteEditorModel
+    let mediaLibrary: MediaLibrary
+    let imageStudio: ImageStudioModel
+    let videoStudio: VideoStudioViewModel
+    let publicationStudio: PublicationStudioModel
+    let creativeWorkspace: CreativeWorkspaceModel
     var notesHaveUnsavedChanges = false {
         didSet { if notesHaveUnsavedChanges { noteListReveal = nil } }
     }
@@ -55,9 +68,18 @@ final class AppModel: ObservableObject {
     private let pageSize = 200
     private var listLoading = false
 
-    init(store: NoteStore? = nil, browser: GitHubBrowserModel? = nil, editor: WebsiteEditorModel? = nil) {
+    init(store: NoteStore? = nil, browser: GitHubBrowserModel? = nil, editor: WebsiteEditorModel? = nil, media: MediaLibrary? = nil, creative: CreativeWorkspaceModel? = nil) {
         self.githubBrowser = browser ?? GitHubBrowserModel()
         self.websiteEditor = editor ?? WebsiteEditorModel()
+        let mediaLibrary = creative?.library ?? media ?? MediaLibrary()
+        self.mediaLibrary = mediaLibrary
+        let image = creative?.image ?? ImageStudioModel(library: mediaLibrary)
+        let video = creative?.video ?? VideoStudioViewModel(library: mediaLibrary)
+        let publication = creative?.publication ?? PublicationStudioModel(library: mediaLibrary)
+        self.imageStudio = image
+        self.videoStudio = video
+        self.publicationStudio = publication
+        self.creativeWorkspace = creative ?? CreativeWorkspaceModel(library: mediaLibrary, image: image, video: video, publication: publication)
         if let store { self.store = store }
         else {
             do { self.store = try NoteStore() }

@@ -1,0 +1,22 @@
+AgentShelf — dependency notices / 依赖声明
+
+AgentShelf is GPL-3.0-only. Its media editing implementation uses macOS system frameworks and adds no external Swift packages. System frameworks are platform requirements, not copied third-party components.
+媒体编辑代码由本项目实现，使用 macOS 系统框架，没有新增外部 Swift 包。系统框架不随应用重新分发。
+
+SQLite: system library, public domain; https://sqlite.org/copyright.html
+SQLite 使用系统库，官方提供公有领域声明。
+
+GitHub CLI: optional official tool, MIT, Copyright (c) 2019 GitHub Inc.
+https://github.com/cli/cli/blob/trunk/LICENSE
+Not embedded. An existing installation may be reused, or an official build installed on request. The license text is in GitHubCLILicense.txt.
+不内嵌，可复用已有安装或按用户选择安装官方版本。许可全文见 GitHubCLILicense.txt。
+
+whisper.cpp: optional user-configured local engine, MIT, Copyright (c) 2023-2026 The ggml authors.
+https://github.com/ggml-org/whisper.cpp/blob/master/LICENSE
+Neither this engine nor model weights are distributed or downloaded by AgentShelf. Model weight licenses must be checked separately.
+不分发、不下载此引擎或模型权重。模型权重需单独核查许可。
+
+GitHub mark: trademark graphic under the official logo policy. See GitHubMarkNotice.txt.
+GitHub 图形适用官方商标使用政策，声明见 GitHubMarkNotice.txt。
+
+Full provenance / 完整来源：https://github.com/dev-zy23/AgentShelf/blob/main/docs/dependencies.md

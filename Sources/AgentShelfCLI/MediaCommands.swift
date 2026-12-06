@@ -1,0 +1,141 @@
+import Foundation
+import AgentShelfCore
+import AgentShelfMedia
+
+enum MediaCommands {
+    static func run(_ args: [String]) async throws {
+        guard let command=args.first, command != "--help", command != "help" else { print(help); return }
+        let o=try ParsedArguments(Array(args.dropFirst()), values:["--asset","--title","--file","--revision","--output","--format","--kind"],flags:["--json"])
+        let library=MediaLibrary()
+        switch command {
+        case "import":
+            try o.requirePositionals(1)
+            try json(await library.importAsset(from:url(o.positionals[0])))
+        case "assets":
+            try o.requirePositionals(0); try json(await library.listAssets())
+        case "asset":
+            try o.requirePositionals(1)
+            guard let asset=try await library.listAssets().first(where:{$0.id==o.positionals[0]}) else{throw MediaError.notFound}
+            try json(AssetInspection(asset:asset,filePath:await library.assetURL(id:asset.id).path))
+        case "artifacts":
+            try o.requirePositionals(0); try json(await library.listArtifacts())
+        case "artifact":
+            try o.requirePositionals(1)
+            guard let artifact=try await library.listArtifacts().first(where:{$0.id==o.positionals[0]}) else{throw MediaError.notFound}
+            try json(ArtifactInspection(artifact:artifact,filePath:await library.artifactURL(id:artifact.id).path))
+        case "projects":
+            try o.requirePositionals(0)
+            let kind:MediaKind?
+            if let raw=o.values["--kind"] {guard let value=MediaKind(rawValue:raw) else{throw MediaError.invalid("--kind 需要 image、video 或 audio。")};kind=value}else{kind=nil}
+            try json(await library.listProjects(kind:kind))
+        case "show", "context":
+            try o.requirePositionals(1);let project=try await library.project(id:o.positionals[0])
+            if command=="show" {try json(project)}else {
+                print("""
+                请检查这个本机媒体项目，再修改配方或导出；保留原件。
+                项目ID：\(project.id)
+                项目类型：\(project.kind.rawValue)
+                预期修订：\(project.revision)
+                读取：agentshelf media show \(project.id) --json
+                更新：agentshelf media update \(project.id) --revision \(project.revision) --file recipe.json --json
+                导出：agentshelf media render \(project.id) --revision \(project.revision) --output 新文件路径 --json
+                若发生冲突，重新读取并核对，不覆盖新的手工编辑。
+                """)
+            }
+        case "create":
+            try o.requirePositionals(0)
+            guard let assetID=o.values["--asset"] else{throw MediaError.invalid("请用 --asset 指定已导入的图片或视频。")}
+            guard let asset=try await library.listAssets().first(where:{$0.id==assetID}) else{throw MediaError.notFound}
+            let result:MediaProject
+            if asset.kind == .image {
+                let recipe=try o.values["--file"].map{try imageRecipe(url($0))} ?? ImageRecipe()
+                result=try await library.createProject(title:o.values["--title"] ?? asset.displayName,kind:.image,assetIDs:[assetID],recipe:recipe)
+            } else if asset.kind == .video {
+                let recipe=try o.values["--file"].map{try videoRecipe(url($0))} ?? VideoRecipe(clips:[VideoClip(assetID:assetID)])
+                try recipe.validate()
+                result=try await library.createProject(title:o.values["--title"] ?? asset.displayName,kind:.video,assetIDs:recipe.assetIDs,recipe:recipe)
+            } else {throw MediaError.unsupported("声音素材请作为视频配方中的独立音轨使用。")}
+            try json(result)
+        case "update":
+            try o.requirePositionals(1)
+            guard let path=o.values["--file"],let raw=o.values["--revision"],let revision=Int(raw),revision>0 else {
+                throw MediaError.invalid("更新需要 --file 配方.json 和 --revision 当前修订号。")
+            }
+            var project=try await library.project(id:o.positionals[0])
+            guard project.revision==revision else{throw MediaError.conflict}
+            if project.kind == .image {try project.setRecipe(imageRecipe(url(path)))}
+            else if project.kind == .video {let recipe=try videoRecipe(url(path));try project.setRecipe(recipe);project.assetIDs=recipe.assetIDs}
+            else{throw MediaError.unsupported("此项目尚无编辑配方。") }
+            if let title=o.values["--title"]{project.title=title}
+            try json(await library.saveProject(project,expectedRevision:revision))
+        case "render":
+            try o.requirePositionals(1)
+            guard let path=o.values["--output"] else{throw MediaError.invalid("请用 --output 指定一个尚不存在的成品文件。")}
+            let project=try await library.project(id:o.positionals[0])
+            if let raw=o.values["--revision"] {
+                guard Int(raw)==project.revision else{throw MediaError.conflict}
+            }
+            let output:URL
+            if project.kind == .image,let id=project.assetIDs.first {
+                let recipe=try project.decodeRecipe(ImageRecipe.self);try recipe.validate()
+                let raw=o.values["--format"] ?? (["jpg","jpeg"].contains(url(path).pathExtension.lowercased()) ? "jpeg":"png")
+                guard let format=ImageExportFormat(rawValue:raw) else{throw MediaError.invalid("--format 需要 png 或 jpeg。")}
+                let source=try await library.assetURL(id:id)
+                output=try await ImageRenderer().export(sourceURL:source,recipe:recipe,to:url(path),format:format).url
+            } else if project.kind == .video {
+                let recipe=try project.decodeRecipe(VideoRecipe.self);try recipe.validate()
+                var assets:[String:URL]=[:];for id in recipe.assetIDs{assets[id]=try await library.assetURL(id:id)}
+                output=try await VideoRenderer().export(recipe:recipe,assets:assets,to:url(path))
+            } else{throw MediaError.unsupported("此项目没有可用渲染器。")}
+            do{try json(await library.registerArtifact(file:output,project:project,kind:project.kind))}
+            catch{throw MediaError.invalid("成品文件已保存，但素材库登记失败，请保留文件并重新读取项目核对。")}
+        case "cover":
+            try o.requirePositionals(1)
+            guard let path=o.values["--output"] else{throw MediaError.invalid("需要 --output 新封面.png。")}
+            let project=try await library.project(id:o.positionals[0]);guard project.kind == .video else{throw MediaError.unsupported("封面需要视频项目。")}
+            if let revision=o.values["--revision"]{guard Int(revision)==project.revision else{throw MediaError.conflict}}
+            let recipe=try project.decodeRecipe(VideoRecipe.self)
+            guard let artifact=try await library.listArtifacts().first(where:{$0.projectID==project.id && $0.projectRevision==project.revision && $0.kind == .video}) else{throw MediaError.invalid("请先导出当前修订的视频，再导出对应封面。")}
+            let source=try await library.artifactURL(id:artifact.id)
+            let result=try await VideoRenderer().exportCover(videoURL:source,time:recipe.coverTime,to:url(path))
+            try json(await library.registerArtifact(file:result,project:project,kind:.image))
+        default: throw MediaError.invalid("未知 media 命令，请运行 agentshelf media --help。")
+        }
+    }
+    private struct AssetInspection: Encodable {let asset:MediaAsset;let filePath:String}
+    private struct ArtifactInspection: Encodable {let artifact:MediaArtifact;let filePath:String}
+    private static func imageRecipe(_ file:URL)throws->ImageRecipe {
+        let data=try MediaFiles.read(file)
+        let raw=try JSONDecoder().decode(MediaJSON.self,from:data)
+        let recipe=try raw.decode(ImageRecipe.self);try recipe.validate()
+        guard try MediaJSON(recipe)==raw else{throw MediaError.invalid("配方包含未知字段或不支持的值，请先读取项目再修改。")}
+        return recipe
+    }
+    private static func videoRecipe(_ file:URL)throws->VideoRecipe {
+        let raw=try JSONDecoder().decode(MediaJSON.self,from:MediaFiles.read(file))
+        let recipe=try raw.decode(VideoRecipe.self);try recipe.validate()
+        guard try MediaJSON(recipe)==raw else{throw MediaError.invalid("视频配方包含未知字段。")};return recipe
+    }
+    static func url(_ path:String)->URL {URL(fileURLWithPath:(path as NSString).expandingTildeInPath).standardizedFileURL}
+    static func json<T:Encodable>(_ value:T)throws {
+        let e=JSONEncoder();e.outputFormatting=[.prettyPrinted,.sortedKeys,.withoutEscapingSlashes]
+        let data=try e.encode(value);try FileHandle.standardOutput.write(contentsOf:data);print("")
+    }
+    private static let help="""
+    本机媒体项目与 Agent 协作：
+      agentshelf media import 文件路径 --json
+      agentshelf media assets --json
+      agentshelf media asset 素材ID --json
+      agentshelf media create --asset 素材ID --title 名称 [--file 配方.json] --json
+      agentshelf media projects [--kind image|video] --json
+      agentshelf media show 项目ID --json
+      agentshelf media context 项目ID
+      agentshelf media update 项目ID --revision 修订号 --file 配方.json --json
+      agentshelf media render 项目ID --output 新文件路径 [--format png|jpeg] --json
+      agentshelf media cover 视频项目ID --revision N --output 新封面.png --json
+      agentshelf media artifacts --json
+      agentshelf media artifact 成品ID --json
+
+    配方是 show 输出中的 recipe 对象。修改需要准确修订号；导出不覆盖已有文件。
+    """
+}

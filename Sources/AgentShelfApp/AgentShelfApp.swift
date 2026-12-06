@@ -30,7 +30,7 @@ struct AgentShelfApp: App {
             }
             CommandGroup(replacing: .appInfo) {
                 Button("关于 \(ProductInfo.name)") {
-                    NSApp.orderFrontStandardAboutPanel(options: [.applicationName: ProductInfo.name, .applicationVersion: ProductInfo.version, .credits: NSAttributedString(string: "网页文字编辑与本机问答记录\n复制：⌘C · 粘贴：⌘V")])
+                    NSApp.orderFrontStandardAboutPanel(options: [.applicationName: ProductInfo.name, .applicationVersion: ProductInfo.version, .credits: NSAttributedString(string: "网页、媒体创作与本机问答记录\n复制：⌘C · 粘贴：⌘V")])
                 }
             }
         }
