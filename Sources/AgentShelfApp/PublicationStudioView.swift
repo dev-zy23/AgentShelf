@@ -240,13 +240,16 @@ struct PublicationStudioView: View {
     @State private var confirmReload = false
     private let managesDraftSelection: Bool
     private let importAction: (() -> Void)?
+    private let phoneLayoutObserver: (([PublicationPhoneRegion: CGRect]) -> Void)?
 
     init(library: MediaLibrary, store: PublicationStore = PublicationStore()) {
         _model = StateObject(wrappedValue: PublicationStudioModel(library: library, store: store))
-        managesDraftSelection = true; importAction = nil
+        managesDraftSelection = true; importAction = nil; phoneLayoutObserver = nil
     }
-    init(model: PublicationStudioModel, managesDraftSelection: Bool = true, importAction: (() -> Void)? = nil) {
+    init(model: PublicationStudioModel, managesDraftSelection: Bool = true, importAction: (() -> Void)? = nil,
+         phoneLayoutObserver: (([PublicationPhoneRegion: CGRect]) -> Void)? = nil) {
         _model = StateObject(wrappedValue: model); self.managesDraftSelection = managesDraftSelection; self.importAction = importAction
+        self.phoneLayoutObserver = phoneLayoutObserver
     }
 
     var body: some View {
@@ -425,27 +428,95 @@ struct PublicationStudioView: View {
         }
     }
     private var phonePreview: some View {
-        VStack(spacing: 12) {
-            HStack {
-                Text("手机预览").font(.headline)
-                Spacer()
-                Picker("预览位置", selection: $previewMode) {
-                    Text("信息流").tag(PublicationPreviewMode.feed)
-                    Text("详情").tag(PublicationPreviewMode.detail)
-                }.pickerStyle(.segmented).frame(maxWidth: 180)
-            }
-            if let draft = model.draft {
-                PublicationPhone(draft: draft, urls: model.artifactURLs, mode: previewMode, selectedImage: $selectedImage)
-                    .frame(maxWidth: 370, maxHeight: .infinity)
-            }
-            Text("仅模拟内容呈现，不代表官方界面或发布结果。")
-                .font(.caption).foregroundStyle(.black).multilineTextAlignment(.center)
-        }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.black.opacity(0.025))
+        PublicationPhonePanel(draft: model.draft, urls: model.artifactURLs,
+                              mode: $previewMode, selectedImage: $selectedImage, onLayout: phoneLayoutObserver)
     }
 }
 
-private enum PublicationPreviewMode: Hashable { case feed, detail }
+enum PublicationPreviewMode: Hashable { case feed, detail }
+
+/// The 393×852 logical canvas has the same portrait aspect ratio as the
+/// iPhone 15 display (1179×2556 pixels), not its physical enclosure dimensions.
+/// Apple specification: https://support.apple.com/en-us/111831
+struct PhonePreviewLayout {
+    static let logicalSize = CGSize(width: 393, height: 852)
+    let scale: CGFloat
+    let size: CGSize
+    init(available: CGSize) {
+        let width = available.width.isFinite ? max(0, available.width) : 0
+        let height = available.height.isFinite ? max(0, available.height) : 0
+        scale = min(width / Self.logicalSize.width, height / Self.logicalSize.height)
+        size = CGSize(width: Self.logicalSize.width * scale, height: Self.logicalSize.height * scale)
+    }
+}
+
+enum PublicationPhoneRegion: Hashable {
+    case panel, controls, availableCanvas, canvas, status, pageHeader, contentViewport, bodyText, footer, video
+}
+
+private struct PublicationPhoneRegions: PreferenceKey {
+    static var defaultValue: [PublicationPhoneRegion: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [PublicationPhoneRegion: Anchor<CGRect>],
+                       nextValue: () -> [PublicationPhoneRegion: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+private extension View {
+    func phoneRegion(_ region: PublicationPhoneRegion) -> some View {
+        transformAnchorPreference(key: PublicationPhoneRegions.self, value: .bounds) { regions, anchor in
+            regions[region] = anchor
+        }
+    }
+}
+
+/// Production panel shared with real-window layout regression tests. Geometry
+/// callbacks resolve actual rendered anchors, including scaling and scrolling.
+struct PublicationPhonePanel: View {
+    let draft: PublicationDraft?
+    let urls: [String: URL]
+    @Binding var mode: PublicationPreviewMode
+    @Binding var selectedImage: Int
+    var onLayout: (([PublicationPhoneRegion: CGRect]) -> Void)? = nil
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("手机预览").font(.headline)
+                Spacer(minLength: 4)
+                Picker("预览位置", selection: $mode) {
+                    Text("信息流").tag(PublicationPreviewMode.feed)
+                    Text("详情").tag(PublicationPreviewMode.detail)
+                }.pickerStyle(.segmented).frame(maxWidth: 180)
+            }.phoneRegion(.controls)
+            GeometryReader { viewport in
+                let layout = PhonePreviewLayout(available: viewport.size)
+                if let draft, layout.scale > 0 {
+                    PublicationPhone(draft: draft, urls: urls, mode: mode, selectedImage: $selectedImage)
+                        .frame(width: PhonePreviewLayout.logicalSize.width, height: PhonePreviewLayout.logicalSize.height)
+                        .phoneRegion(.canvas)
+                        .scaleEffect(layout.scale, anchor: .topLeading)
+                        .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                }
+            }.phoneRegion(.availableCanvas)
+            Text("仅模拟内容呈现，不代表官方界面或发布结果。")
+                .font(.caption).foregroundStyle(.black).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16).frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .background(Color.black.opacity(0.025)).phoneRegion(.panel)
+        .overlayPreferenceValue(PublicationPhoneRegions.self) { anchors in
+            GeometryReader { proxy in
+                let origin = proxy.frame(in: .global).origin
+                let frames = anchors.mapValues { proxy[$0].offsetBy(dx: origin.x, dy: origin.y) }
+                Color.clear
+                    .onAppear { onLayout?(frames) }
+                    .onChange(of: frames) { _, value in onLayout?(value) }
+            }.allowsHitTesting(false)
+        }
+    }
+}
 
 private struct PublicationPhone: View {
     let draft: PublicationDraft
@@ -461,14 +532,14 @@ private struct PublicationPhone: View {
                 Capsule().fill(.black).frame(width: 68, height: 18)
                 Spacer()
                 Image(systemName: "battery.100percent").font(.caption)
-            }.padding(.horizontal, 18).padding(.vertical, 10)
+            }.padding(.horizontal, 18).padding(.vertical, 10).phoneRegion(.status)
             HStack {
                 if mode == .detail { Image(systemName: "chevron.left") }
                 Text(isDouyin ? (mode == .feed ? "推荐 · 模拟" : "内容详情 · 模拟") : (mode == .feed ? "发现 · 模拟" : "笔记详情 · 模拟"))
                     .font(.subheadline.bold())
                 Spacer()
                 Image(systemName: "magnifyingglass")
-            }.padding(14)
+            }.padding(14).phoneRegion(.pageHeader)
             Divider()
             GeometryReader { viewport in
             ScrollView {
@@ -482,6 +553,7 @@ private struct PublicationPhone: View {
                                 Text("@我的内容").font(.subheadline.bold())
                                 if !draft.title.isEmpty { Text(verbatim: draft.title).font(.headline).lineLimit(2) }
                                 Text(verbatim: draft.body).font(.system(size: 14)).lineSpacing(4).lineLimit(3)
+                                    .phoneRegion(.bodyText)
                                 if !draft.topics.isEmpty { Text(verbatim: topicText).font(.caption).lineLimit(2) }
                                 HStack(spacing: 24) { Image(systemName: "heart"); Image(systemName: "bubble"); Image(systemName: "star") }
                             }.foregroundStyle(.white).padding(15)
@@ -497,7 +569,7 @@ private struct PublicationPhone: View {
                         }
                         if !draft.title.isEmpty { Text(verbatim: draft.title).font(.headline).textSelection(.enabled) }
                         Text(verbatim: draft.body).font(.system(size: 14)).lineSpacing(4)
-                            .lineLimit(mode == .feed ? 5 : nil).textSelection(.enabled)
+                            .lineLimit(mode == .feed ? 5 : nil).textSelection(.enabled).phoneRegion(.bodyText)
                         if !draft.topics.isEmpty {
                             Text(verbatim: topicText)
                                 .font(.system(size: 13)).foregroundStyle(isDouyin ? Color.cyan : Color.blue).textSelection(.enabled)
@@ -511,22 +583,21 @@ private struct PublicationPhone: View {
                     }
                 }
             }
-            }
+            }.phoneRegion(.contentViewport)
             Divider()
             HStack { Text(mode == .feed ? "首页     消息     我的" : "说点什么…"); Spacer(); Image(systemName: "square.and.arrow.up") }
-                .font(.caption).padding(15)
+                .font(.caption).padding(15).phoneRegion(.footer)
         }
         .foregroundStyle(isDouyin ? Color.white : Color.black).background(isDouyin ? Color.black : Color.white)
         .clipShape(RoundedRectangle(cornerRadius: 30))
-        .overlay(RoundedRectangle(cornerRadius: 30).stroke(Color.black, lineWidth: 5))
-        .padding(3)
+        .overlay(RoundedRectangle(cornerRadius: 30).strokeBorder(Color.black, lineWidth: 5))
         .onChange(of: draft.orderedImageIDs.count) { _, count in selectedImage = min(selectedImage, max(0, count - 1)) }
     }
     private var topicText: String { draft.topics.map { $0.hasPrefix("#") ? $0 : "#" + $0 }.joined(separator: " ") }
     @ViewBuilder private var media: some View {
         if draft.format == .videoPost {
             PublicationVideo(url: draft.videoArtifactID.flatMap { urls[$0] }, cover: draft.coverArtifactID.flatMap { urls[$0] })
-                .aspectRatio(9.0 / 16.0, contentMode: .fit).clipped()
+                .aspectRatio(9.0 / 16.0, contentMode: .fit).clipped().phoneRegion(.video)
         } else { imageCarousel }
     }
     private var imageCarousel: some View {

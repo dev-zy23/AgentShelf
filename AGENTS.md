@@ -23,3 +23,7 @@ Only perform remote writes when explicitly requested or through the app's submit
 ## Open-source dependencies
 
 Use third-party packages, code, redistributable models and assets only with explicit licenses compatible with GPL-3.0-only. Preserve required notices and record provenance. Do not treat a public download or GitHub repository as a license. System frameworks are platform requirements rather than bundled third-party packages; model weights require a separate license check from their inference engine.
+
+## Layout contracts
+
+Use `StudioWorkspaceFrame` and `StudioAdaptiveToolbar` for creation workspaces. Keep headers at the top leading edge and allocate the remaining area to every content state, including empty/new projects. Do not rely on the default centering of an expanded frame or ViewThatFits. Verify actual header/control geometry across empty, single-media, mixed-media and resized windows; containment alone does not prove correct placement. Keep the phone preview at its fixed iPhone portrait canvas ratio and scale the complete canvas uniformly; never mount native controls with a zero scale.

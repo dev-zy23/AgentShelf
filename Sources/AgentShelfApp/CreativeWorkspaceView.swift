@@ -219,25 +219,30 @@ final class CreativeWorkspaceModel: ObservableObject {
 struct CreativeWorkspaceView: View {
     @ObservedObject var model:CreativeWorkspaceModel
     var body:some View {
-        VStack(spacing:0){
+        StudioWorkspaceFrame(id: "creative") {
             header
             if model.busy {HStack{if let progress=model.progress{ProgressView(value:progress).frame(maxWidth:180)}else{ProgressView().controlSize(.small)};Text(model.stage).font(.caption);Spacer()}.padding(10)}
             if let error=model.error{HStack{Image(systemName:"exclamationmark.triangle");Text(error).textSelection(.enabled);Spacer();Button("关闭"){model.error=nil}}.padding(10).background(.orange.opacity(0.12))}
             if model.current != nil {
-                Picker("工作页",selection:$model.page){ForEach(CreativeWorkspaceModel.Page.allCases){Text($0.rawValue).tag($0)}}.pickerStyle(.segmented).padding(10)
+                Picker("工作页",selection:$model.page){ForEach(CreativeWorkspaceModel.Page.allCases){Text($0.rawValue).tag($0)}}
+                    .pickerStyle(.segmented).padding(10).studioLayoutRegion("creative.tabs")
                 if model.page == .image,!model.images.isEmpty {imageStrip}
                 Divider()
-                page.disabled(model.busy)
-            } else {ContentUnavailableView("新建创作项目",systemImage:"square.stack.3d.up",description:Text("把图片、视频和文案放在同一个项目，逐个处理，再预览社交媒体效果。"))}
-        }.frame(minWidth:0,maxWidth:.infinity,maxHeight:.infinity)
+            }
+        } content: {
+            if model.current != nil { page.disabled(model.busy) }
+            else {ContentUnavailableView("新建创作项目",systemImage:"square.stack.3d.up",description:Text("把图片、视频和文案放在同一个项目，逐个处理，再预览社交媒体效果。"))}
+        }
         .task{await model.start()}
         .onChange(of:model.page){_,page in if page == .publication{Task{do{try await model.flush();await model.publication.refreshLibrary()}catch{model.error=error.localizedDescription}}}}
     }
     private var header:some View {
-        ViewThatFits(in:.horizontal){headerRow;VStack(alignment:.leading,spacing:8){projectControls;actionControls}}
-            .padding(10).background(.bar)
+        StudioAdaptiveToolbar {
+            projectControls.studioLayoutRegion("creative.projectControls")
+        } trailing: {
+            actionControls
+        }.padding(10).background(.bar)
     }
-    private var headerRow:some View {HStack{projectControls;Spacer(minLength:8);actionControls}.fixedSize(horizontal:true,vertical:false)}
     private var projectControls:some View {
         HStack{
             Menu{ForEach(model.projects){project in Button(project.title){Task{await model.select(project.id)}}}}label:{Label("项目",systemImage:"square.stack")}
@@ -253,7 +258,7 @@ struct CreativeWorkspaceView: View {
     @ViewBuilder private var page:some View {
         switch model.page {
         case .image:if model.images.isEmpty{empty("添加图片后逐张精修")}else{ImageStudioView(model:model.image,embedded:true)}
-        case .video:if model.videos.isEmpty{empty("添加一个或多个视频后开始制作")}else{VStack(spacing:0){SubtitleToolsView(model:model.subtitleTools);VideoStudioView(model:model.video,embedded:true,assetIDs:model.current?.assetIDs)}}
+        case .video:if model.videos.isEmpty{empty("添加一个或多个视频后开始制作")}else{VStack(spacing:0){StudioAdaptiveToolbar { SubtitleToolsView(model:model.subtitleTools).studioLayoutRegion("video.subtitleControls") } trailing: { EmptyView() }.padding(.horizontal,12).padding(.vertical,8);VideoStudioView(model:model.video,embedded:true,assetIDs:model.current?.assetIDs)}}
         case .publication:PublicationStudioView(model:model.publication,managesDraftSelection:false,importAction:model.chooseImport)
         }
     }

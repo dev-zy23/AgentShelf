@@ -383,11 +383,11 @@ struct VideoStudioView: View {
     var body: some View {
         HSplitView {
             libraryColumn.frame(minWidth: 170, idealWidth: 190, maxWidth: 230)
-            VStack(spacing: 12) {
-                header
+            StudioWorkspaceFrame(id: "video") { header } content: {
+                VStack(alignment: .leading, spacing: 12) {
                 if let player = model.player { NativeVideoPlayer(player: player).frame(minHeight: 200, idealHeight: 300, maxHeight: 380) }
                 else { ContentUnavailableView(model.recipe.clips.isEmpty ? "导入视频，开始制作" : "生成预览查看效果", systemImage: "film.stack", description: Text("添加多个片段与独立音轨，再生成准确预览。"))
-                    .frame(height: 200) }
+                    .frame(maxWidth: .infinity).frame(height: 200) }
                 if !model.previewIsCurrent, model.player != nil { Text("配方已更新；点“生成预览”查看新的画面与混音。") }
                 VideoTimelineStrip(recipe: model.recipe, duration: model.estimatedDuration,
                     clipDurations: model.recipe.clips.map { max(0, ($0.trimEnd ?? model.asset($0.assetID)?.duration ?? 0) - $0.trimStart) / max(0.25, $0.speed) },
@@ -400,7 +400,8 @@ struct VideoStudioView: View {
                     Text("输出与封面").tag(3)
                 }.pickerStyle(.segmented)
                 ScrollView { editorContent.padding(.vertical, 4).disabled(model.switching) }.frame(maxHeight: .infinity)
-            }.padding(12).frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+                }.padding(.top, 12)
+            }.padding(12).frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .foregroundStyle(.black)
         .disabled(model.terminating)
@@ -450,12 +451,10 @@ struct VideoStudioView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !embedded { BlackPlaceholderTextField("作品名称", text: $model.title).textFieldStyle(.roundedBorder) }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { saveControls; Spacer(minLength: 8); renderControls }
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack { saveControls; Spacer(minLength: 0) }
-                    HStack { renderControls; Spacer(minLength: 0) }
-                }
+            StudioAdaptiveToolbar {
+                HStack(spacing: 8) { saveControls }.studioLayoutRegion("video.controls")
+            } trailing: {
+                HStack(spacing: 8) { renderControls }
             }
         }.controlSize(.small).disabled(model.switching)
     }

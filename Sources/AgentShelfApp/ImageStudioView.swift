@@ -25,15 +25,16 @@ struct ImageStudioView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await model.reload(selectFirst: !embedded) } }
     }
     private var workspace: some View {
-        VStack(spacing: 0) {
-                toolbar
-                if let error = model.error { message(error, error: true) }
-                else if let notice = model.notice { message(notice, error: false) }
-                HSplitView {
-                    preview.frame(minWidth: 220, maxWidth: .infinity, maxHeight: .infinity)
-                    inspector.frame(minWidth: 225, idealWidth: 250, maxWidth: 300)
-                }
-        }.frame(minWidth: 470, maxWidth: .infinity, maxHeight: .infinity)
+        StudioWorkspaceFrame(id: "image") {
+            toolbar
+            if let error = model.error { message(error, error: true) }
+            else if let notice = model.notice { message(notice, error: false) }
+        } content: {
+            HSplitView {
+                preview.frame(minWidth: 220, maxWidth: .infinity, maxHeight: .infinity)
+                inspector.frame(minWidth: 225, idealWidth: 250, maxWidth: 300)
+            }
+        }.frame(minWidth: 470)
     }
     private var projectList: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -61,18 +62,12 @@ struct ImageStudioView: View {
         }
     }
     private var toolbar: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                historyControls
-                Spacer(minLength: 8)
-                progressControls
-                projectActions
-            }.fixedSize(horizontal: true, vertical: false)
-            VStack(spacing: 8) {
-                HStack(spacing: 8) { historyControls; Spacer(minLength: 0); progressControls }
-                HStack(spacing: 8) { Spacer(minLength: 0); projectActions }
-            }
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(10).background(.bar)
+        StudioAdaptiveToolbar {
+            HStack(spacing: 8) { historyControls; progressControls }
+                .studioLayoutRegion("image.controls")
+        } trailing: {
+            HStack(spacing: 8) { projectActions }
+        }.padding(10).background(.bar)
     }
     @ViewBuilder private var historyControls: some View {
             if !embedded { Button("导入图片…", action: model.chooseImport) }
