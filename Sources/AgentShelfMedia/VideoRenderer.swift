@@ -202,6 +202,16 @@ public actor VideoRenderer {
             let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
             layer.setCropRectangle(geometry.crop, at: Self.time(cursor))
             layer.setTransform(geometry.transform, at: Self.time(cursor))
+            // Fades are measured in the edited clip's timeline seconds, just
+            // like its original audio. A fresh layer explicitly resets opacity
+            // for every clip, including silent or muted sources.
+            let opacity = Self.envelope(start: cursor, duration: duration, volume: 1,
+                fadeIn: clip.fadeIn, fadeOut: clip.fadeOut, ducking: [], duckFactor: 1)
+            layer.setOpacity(Float(opacity.first?.volume ?? 1), at: Self.time(cursor))
+            for pair in zip(opacity, opacity.dropFirst()) {
+                layer.setOpacityRamp(fromStartOpacity: Float(pair.0.volume), toEndOpacity: Float(pair.1.volume),
+                    timeRange: CMTimeRange(start: Self.time(pair.0.time), duration: Self.time(pair.1.time - pair.0.time)))
+            }
             let instruction = AVMutableVideoCompositionInstruction()
             instruction.timeRange = CMTimeRange(start: Self.time(cursor), duration: Self.time(duration))
             instruction.backgroundColor = CGColor(gray: 0, alpha: 1)
@@ -297,6 +307,11 @@ public actor VideoRenderer {
                          ducking: [ClosedRange<Double>], duckFactor: Double) -> [EnvelopePoint] {
         let end = start + duration, fadeIn = min(fadeIn, duration), fadeOut = min(fadeOut, duration)
         var times = [start, end, start + fadeIn, end - fadeOut]
+        if fadeIn > 0, fadeOut > 0, fadeIn + fadeOut > duration {
+            // min(fadeInGain, fadeOutGain) changes slope where the ramps
+            // intersect. Without this point two overlong fades become 0→0.
+            times.append(start + duration * fadeIn / (fadeIn + fadeOut))
+        }
         for range in ducking { times += [range.lowerBound - 0.15, range.lowerBound, range.upperBound, range.upperBound + 0.3] }
         return Array(Set(times.filter { $0 >= start && $0 <= end })).sorted().map { time in
             let fade = min(fadeIn > 0 ? min(1, (time - start) / fadeIn) : 1,

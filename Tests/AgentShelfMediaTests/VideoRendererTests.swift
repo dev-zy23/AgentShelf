@@ -88,6 +88,75 @@ final class VideoRendererTests: XCTestCase {
         return result
     }
 
+    private func brightness(_ url: URL, at seconds: Double) async throws -> Double {
+        let frame = try await image(url, at: seconds), bytes = try pixels(frame)
+        var sum = 0.0, count = 0
+        // Sample the middle rather than any output letterbox or codec edge.
+        for y in (frame.height / 4)..<(frame.height * 3 / 4) {
+            for x in (frame.width / 4)..<(frame.width * 3 / 4) {
+                let offset = (y * frame.width + x) * 4
+                sum += (Double(bytes[offset]) + Double(bytes[offset + 1]) + Double(bytes[offset + 2])) / 3
+                count += 1
+            }
+        }
+        return sum / Double(max(1, count))
+    }
+
+    func testSilentClipVisualFadesUseTrimmedAndAcceleratedTimelineSeconds() async throws {
+        let root = try directory(), source = try await movie(root, name: "silent-white", seconds: 3, color: (255, 255, 255))
+        let original = try Data(contentsOf: source)
+        let recipe = VideoRecipe(clips: [VideoClip(assetID: "white", trimStart: 0.4, trimEnd: 2.4,
+            speed: 2, originalVolume: 0, fadeIn: 0.2, fadeOut: 0.4)], width: 160, height: 120, frameRate: 20)
+        let output = try await VideoRenderer().export(recipe: recipe, assets: ["white": source],
+            to: root.appendingPathComponent("visual-fades.mp4"))
+        let asset = AVURLAsset(url: output), duration = try await asset.load(.duration).seconds
+        XCTAssertEqual(duration, 1, accuracy: 0.06)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        XCTAssertTrue(audio.isEmpty, "Visual fades must not depend on an audio track or original volume")
+        let first = try await brightness(output, at: 0), entering = try await brightness(output, at: 0.05)
+        let middle = try await brightness(output, at: 0.35), leaving = try await brightness(output, at: 0.8)
+        let last = try await brightness(output, at: 0.95)
+        XCTAssertLessThan(first, 25, "The first decoded frame must fade in from black")
+        XCTAssertGreaterThan(middle, 225)
+        XCTAssertGreaterThan(entering, first + 20)
+        XCTAssertLessThan(entering, middle * 0.8)
+        XCTAssertLessThan(leaving, middle * 0.9)
+        XCTAssertLessThan(last, leaving * 0.75, "The final decoded frames must visibly fade to black")
+        XCTAssertEqual(try Data(contentsOf: source), original)
+    }
+
+    func testAFadedClipDoesNotCarryItsOpacityIntoTheNextUnfadedClip() async throws {
+        let root = try directory(), source = try await movie(root, name: "joined-white", seconds: 1.6, color: (255, 255, 255))
+        let recipe = VideoRecipe(clips: [VideoClip(assetID: "white", trimEnd: 0.8, fadeOut: 0.4),
+            VideoClip(assetID: "white", trimStart: 0.8, trimEnd: 1.6)], width: 160, height: 120, frameRate: 20)
+        let output = try await VideoRenderer().export(recipe: recipe, assets: ["white": source],
+            to: root.appendingPathComponent("clip-reset.mp4"))
+        let fading = try await brightness(output, at: 0.75), secondStart = try await brightness(output, at: 0.8)
+        let secondMiddle = try await brightness(output, at: 1.1), secondEnd = try await brightness(output, at: 1.55)
+        XCTAssertLessThan(fading, secondStart * 0.65)
+        XCTAssertGreaterThan(secondStart, 225, "A zero-fade clip must start at full opacity after a preceding fade-out")
+        XCTAssertGreaterThan(secondEnd, 225, "Zero fade-out must leave the last real frame unchanged")
+        XCTAssertEqual(secondStart, secondMiddle, accuracy: 12)
+        XCTAssertEqual(secondEnd, secondMiddle, accuracy: 12)
+    }
+
+    func testOverlongAndOverlappingFadesExportNonzeroPeaksWithoutOverlappingOpacityRamps() async throws {
+        let root = try directory(), source = try await movie(root, name: "overlapping-white", seconds: 2, color: (255, 255, 255))
+        let recipe = VideoRecipe(clips: [VideoClip(assetID: "white", trimEnd: 1, fadeIn: 2, fadeOut: 3),
+            VideoClip(assetID: "white", trimStart: 1, trimEnd: 2, fadeIn: 0.8, fadeOut: 0.8)],
+            width: 160, height: 120, frameRate: 20)
+        let output = try await VideoRenderer().export(recipe: recipe, assets: ["white": source],
+            to: root.appendingPathComponent("overlapping-fades.mp4"))
+        for start in [0.0, 1.0] {
+            let beginning = try await brightness(output, at: start + 0.05)
+            let peak = try await brightness(output, at: start + 0.5)
+            let ending = try await brightness(output, at: start + 0.95)
+            XCTAssertGreaterThan(peak, 100, "Clamped/overlapping fades must meet at a visible peak, not produce an entirely black clip")
+            XCTAssertLessThan(beginning, peak * 0.6)
+            XCTAssertLessThan(ending, peak * 0.6)
+        }
+    }
+
     func testTwoTrimmedClipsApplySpeedAndOrderAndPreserveOriginalBytes() async throws {
         let root = try directory()
         let red = try await movie(root, name: "red", color: (255, 0, 0))
@@ -156,7 +225,7 @@ final class VideoRendererTests: XCTestCase {
     }
 
     func testOriginalAudioFollowsTheTrimmedAndAcceleratedClipAndCanBeMutedIndependently() async throws {
-        let root = try directory(), video = try await movie(root, name: "silent", seconds: 2)
+        let root = try directory(), video = try await movie(root, name: "silent", seconds: 2, color: (255, 255, 255))
         let wave = try wave(root, name: "original", seconds: 2, amplitude: 0.35)
         let composition = AVMutableComposition(), videoAsset = AVURLAsset(url: video), audioAsset = AVURLAsset(url: wave)
         let videos = try await videoAsset.loadTracks(withMediaType: .video), audios = try await audioAsset.loadTracks(withMediaType: .audio)
@@ -170,7 +239,8 @@ final class VideoRendererTests: XCTestCase {
         muxer.outputURL = muxed; muxer.outputFileType = .mov
         await muxer.export()
         XCTAssertEqual(muxer.status, .completed)
-        var recipe = VideoRecipe(clips: [VideoClip(assetID: "source", trimStart: 0.2, trimEnd: 1.8, speed: 2, originalVolume: 0.5)],
+        var recipe = VideoRecipe(clips: [VideoClip(assetID: "source", trimStart: 0.2, trimEnd: 1.8, speed: 2,
+            originalVolume: 0.5, fadeIn: 0.1, fadeOut: 0.3)],
             width: 160, height: 120, frameRate: 20)
         let renderer = VideoRenderer()
         let audible = try await renderer.export(recipe: recipe, assets: ["source": muxed], to: root.appendingPathComponent("audible.mp4"))
@@ -178,10 +248,20 @@ final class VideoRendererTests: XCTestCase {
         XCTAssertEqual(duration, 0.8, accuracy: 0.08)
         let level = try await rms(audible, range: 0.15...0.65)
         XCTAssertGreaterThan(level, 0.05); XCTAssertLessThan(level, 0.18)
+        let steady = try await rms(audible, range: 0.25...0.45)
+        // The decoded AAC tail can end before the video's final frame. Read a
+        // real interval inside the fade, rather than assuming final PCM exists.
+        let fadeIn = try await rms(audible, range: 0.01...0.03), fadeOut = try await rms(audible, range: 0.68...0.72)
+        XCTAssertLessThan(fadeIn, steady * 0.5, "Adding visual fades must retain the clip's original-audio fade-in")
+        XCTAssertLessThan(fadeOut, steady * 0.5, "Adding visual fades must retain the clip's original-audio fade-out")
+        let fullFrame = try await brightness(audible, at: 0.35), fadedFrame = try await brightness(audible, at: 0.75)
+        XCTAssertLessThan(fadedFrame, fullFrame * 0.8)
         recipe.clips[0].originalVolume = 0
         let muted = try await renderer.export(recipe: recipe, assets: ["source": muxed], to: root.appendingPathComponent("muted.mp4"))
         let tracks = try await AVURLAsset(url: muted).loadTracks(withMediaType: .audio)
         XCTAssertTrue(tracks.isEmpty)
+        let mutedFade = try await brightness(muted, at: 0.75)
+        XCTAssertEqual(mutedFade, fadedFrame, accuracy: 12, "Muting the source must leave its visual fade unchanged")
     }
 
     func testIndependentMusicNarrationAndAmbienceMixWithAudibleFadesAndDucking() async throws {
@@ -198,10 +278,12 @@ final class VideoRendererTests: XCTestCase {
             assets: ["video": source, "music": music, "voice": voice, "ambience": ambience], to: root.appendingPathComponent("mixed.mp4"))
         let baseline = try await rms(output, range: 0.23...0.33), ducked = try await rms(output, range: 0.8...1.2)
         let beginning = try await rms(output, range: 0.01...0.05), restored = try await rms(output, range: 1.8...1.84)
+        let ending = try await rms(output, range: 1.96...1.98)
         XCTAssertGreaterThan(baseline, 0.03)
         XCTAssertLessThan(ducked, baseline * 0.3, "Narration windows must actually lower encoded music samples")
         XCTAssertLessThan(beginning, baseline * 0.5, "A fade-in must be audible in the rendered PCM samples")
         XCTAssertGreaterThan(restored, ducked * 3)
+        XCTAssertLessThan(ending, baseline * 0.5, "Independent music must retain its own fade-out")
     }
 
     func testSpeechWAVKeepsTimelineSilenceAndNarrationButDoesNotReadOrIncludeMusicAndAmbience() async throws {
@@ -224,7 +306,7 @@ final class VideoRendererTests: XCTestCase {
         XCTAssertLessThan(after, 0.0001)
     }
 
-    private func rms(_ url: URL, range: ClosedRange<Double>) async throws -> Double {
+    private func rms(_ url: URL, range: ClosedRange<Double>, file: StaticString = #filePath, line: UInt = #line) async throws -> Double {
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.loadTracks(withMediaType: .audio)
         let track = try XCTUnwrap(tracks.first)
@@ -232,17 +314,19 @@ final class VideoRendererTests: XCTestCase {
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [AVFormatIDKey: kAudioFormatLinearPCM,
             AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false])
         reader.add(output); XCTAssertTrue(reader.startReading())
-        var squares = 0.0, count = 0
+        var squares = 0.0, count = 0, firstPTS = Double.infinity, lastPTS = -Double.infinity
         while let sample = output.copyNextSampleBuffer() {
             guard let block = CMSampleBufferGetDataBuffer(sample), let format = CMSampleBufferGetFormatDescription(sample),
                   let basic = CMAudioFormatDescriptionGetStreamBasicDescription(format) else { continue }
             let channels = Int(basic.pointee.mChannelsPerFrame), rate = basic.pointee.mSampleRate
             let start = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            firstPTS = min(firstPTS, start)
             let byteCount = CMBlockBufferGetDataLength(block)
             var bytes = Data(count: byteCount)
             _ = bytes.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: byteCount, destination: $0.baseAddress!) }
             bytes.withUnsafeBytes { raw in
                 let values = raw.bindMemory(to: Float.self)
+                lastPTS = max(lastPTS, start + Double(max(0, values.count / channels - 1)) / rate)
                 for index in 0..<values.count {
                     let time = start + Double(index / channels) / rate
                     if range.contains(time) { squares += Double(values[index] * values[index]); count += 1 }
@@ -250,7 +334,7 @@ final class VideoRendererTests: XCTestCase {
             }
         }
         XCTAssertEqual(reader.status, .completed)
-        XCTAssertGreaterThan(count, 0)
+        XCTAssertGreaterThan(count, 0, "No decoded PCM samples in requested window \(range); decoded PTS \(firstPTS)...\(lastPTS)", file: file, line: line)
         return sqrt(squares / Double(max(1, count)))
     }
 
@@ -283,6 +367,17 @@ final class VideoRendererTests: XCTestCase {
         XCTAssertEqual(points.first { $0.time == 2.5 }?.volume ?? -1, 0.2, accuracy: 0.001)
         XCTAssertTrue(points.allSatisfy { (0...0.8).contains($0.volume) })
         XCTAssertEqual(points.map(\.time), points.map(\.time).sorted())
+    }
+
+    func testOverlappingFadeEnvelopeIncludesItsTurningPointAndRespectsTheClipOffset() {
+        let overlong = VideoRenderer.envelope(start: 3, duration: 1, volume: 1, fadeIn: 2, fadeOut: 3,
+            ducking: [], duckFactor: 1)
+        XCTAssertEqual(overlong.map(\.time), [3, 3.5, 4])
+        XCTAssertEqual(overlong.map(\.volume), [0, 0.5, 0])
+        let overlap = VideoRenderer.envelope(start: 5, duration: 1, volume: 0.8, fadeIn: 0.8, fadeOut: 0.8,
+            ducking: [], duckFactor: 1)
+        XCTAssertEqual(overlap.first { abs($0.time - 5.5) < 0.000_001 }?.volume ?? -1, 0.5, accuracy: 0.000_001)
+        XCTAssertTrue(zip(overlap, overlap.dropFirst()).allSatisfy { pair in pair.0.time < pair.1.time })
     }
 
     func testInvalidRecipeAndTrimCannotReadOutsideTheSelectedMedia() async throws {

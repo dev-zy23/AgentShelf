@@ -601,7 +601,7 @@ struct VideoStudioView: View {
                         VideoNumberField("宽", value: $clip.crop.width); VideoNumberField("高", value: $clip.crop.height)
                     }
                     VideoFieldGrid { VideoNumberField("原声音量（0–1）", value: $clip.originalVolume)
-                        VideoNumberField("淡入（秒）", value: $clip.fadeIn); VideoNumberField("淡出（秒）", value: $clip.fadeOut) }
+                        VideoNumberField("画面与原声淡入（秒）", value: $clip.fadeIn); VideoNumberField("画面与原声淡出（秒）", value: $clip.fadeOut) }
                 }
 
             }
@@ -638,7 +638,7 @@ struct VideoStudioView: View {
                 HStack { Text(name).font(.headline).lineLimit(2); Spacer(); Picker("类型", selection: $value.role) { ForEach(VideoAudioRole.allCases, id: \.self) { Text($0.label).tag($0) } }.frame(maxWidth: 140); Button("移除", role: .destructive, action: onRemove) }
                 VideoFieldGrid { VideoNumberField("时间线开始（秒）", value: $value.start); VideoNumberField("原件起点", value: $value.trimStart)
                     VideoNumberField("原件终点", value: Binding(get: { value.trimEnd ?? duration }, set: { value.trimEnd = $0 })) }
-                VideoFieldGrid { VideoNumberField("音量（0–1）", value: $value.volume); VideoNumberField("淡入（秒）", value: $value.fadeIn); VideoNumberField("淡出（秒）", value: $value.fadeOut) }
+                VideoFieldGrid { VideoNumberField("音量（0–1）", value: $value.volume); VideoNumberField("声音淡入（秒）", value: $value.fadeIn); VideoNumberField("声音淡出（秒）", value: $value.fadeOut) }
             }
         }
     }
