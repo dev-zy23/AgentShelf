@@ -39,7 +39,7 @@ Tests/AgentShelfMediaTests/    像素、音视频、持久化与冲突验证
 | 原件 | Application Support/AgentShelf/MediaLibrary/originals，摘要去重的私有文件 | URL 按需读取；不随缓存清理，不写回来源 |
 | 参数项目/发布草稿 | CreativeProjects、MediaLibrary/projects 与 PublicationDrafts；原子 JSON、跨进程锁、修订 CAS | 保存只写参数；损坏或冲突保留已有文件 |
 | 已确认成品 | MediaLibrary/renders 与 artifacts 索引；固定项目修订 | 文件先落盘再登记；失败输出不成为可选成品 |
-| 预览与转写中间音频 | 图片缩略在内存；视频预览在系统临时目录；转写临时文件单独私有目录 | 视频替换或切换项目时删除旧预览；最后一份成功预览的退出残留由系统临时目录清理。转写完成/取消后清理私有目录，未实现持久任务队列或代理磁盘缓存 |
+| 预览与转写中间音频 | 图片缩略、视频编辑合成及字幕位图在内存；准确成片／封面准备和转写使用私有临时文件 | 视频编辑预览不重复编码 MP4；切换时取消准备任务并释放媒体及字幕图层。准确成片缓存替换时删除旧临时文件，退出残留由系统临时目录清理。转写完成/取消后清理私有目录，未实现持久任务队列或代理磁盘缓存 |
 | 导入与导出临时文件 | 私有临时目录，随机名 | 流式 I/O，取消清理；不把整段视频放入 Data 或内存帧数组 |
 
 JSON 索引适合本机规模、独立原子文档和 CAS 更新；不扩展问答 SQLite。应用支持数据目录环境变量，App/CLI 和隔离验收一致。资源路径由库生成并检查普通文件身份；日志不写正文、作品或凭据。原件与已引用成品不自动淘汰，当前界面每个渲染器只运行一个重型任务；不承诺未经测量的内存数字。
@@ -53,3 +53,5 @@ JSON 索引适合本机规模、独立原子文档和 CAS 更新；不扩展问�
 第三方开源依赖、系统框架及模型权重分发规则见 [dependencies.md](dependencies.md)。本次代码自行实现，没有新增外部 Swift 包。
 
 0.2.1 界面约束：各工作页共享固定头部与填满剩余区域的布局，未导入素材时也不能改变操作栏位置。手机画布按 iPhone 15 显示比例 393×852 一次等比缩放，依据 [Apple 规格](https://support.apple.com/en-us/111831) 的 1179×2556 像素比例；这不是设备物理机身尺寸。
+
+编辑预览与导出共用片段几何、透明度和音量包络；字幕共用 CoreText 布局而非用另一套 UI 文字重排。[Apple 将 CoreAnimationTool 限于离线处理](https://developer.apple.com/documentation/avfoundation/avvideocomposition/animationtool)，故实时合成不包含该工具；字幕通过 [AVSynchronizedLayer](https://developer.apple.com/documentation/avfoundation/avsynchronizedlayer) 与播放器媒体时间同步。预览不保存配方或登记成品，持久化继续经过原有修订核对。

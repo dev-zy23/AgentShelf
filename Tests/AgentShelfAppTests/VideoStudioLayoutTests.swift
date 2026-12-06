@@ -56,8 +56,9 @@ final class VideoStudioLayoutTests: XCTestCase {
         video.recipe.width = 160; video.recipe.height = 120; video.recipe.frameRate = 20
         video.render(preview: true)
         let deadline = ContinuousClock.now.advanced(by: .seconds(20))
-        while video.working, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertFalse(video.working, "The private fixture preview must finish within its bounded wait")
+        while (video.previewPreparing || !video.previewIsCurrent || video.player == nil), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(video.previewPreparing, "The private fixture preview must finish within its bounded wait")
+        XCTAssertTrue(video.previewIsCurrent)
         XCTAssertNil(video.error)
         let player = try XCTUnwrap(video.player)
         let measurement = VideoStudioMeasurements()
@@ -104,7 +105,17 @@ final class VideoStudioLayoutTests: XCTestCase {
         XCTAssertNil(fixture.workspace.error, scenario.rawValue)
         XCTAssertNotNil(fixture.workspace.current)
         if scenario == .empty { XCTAssertTrue(fixture.workspace.video.recipe.clips.isEmpty) }
-        else { XCTAssertFalse(fixture.workspace.video.recipe.clips.isEmpty) }
+        else {
+            XCTAssertFalse(fixture.workspace.video.recipe.clips.isEmpty)
+            // Compare the same ready state when resizing. Preparing a live
+            // preview temporarily reserves a status row above the video.
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while (fixture.workspace.video.previewPreparing || !fixture.workspace.video.previewIsCurrent), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(fixture.workspace.video.previewIsCurrent)
+            XCTAssertFalse(fixture.workspace.video.previewPreparing)
+        }
         return fixture
     }
 

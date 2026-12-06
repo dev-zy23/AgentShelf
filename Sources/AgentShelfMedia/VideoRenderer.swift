@@ -47,6 +47,33 @@ public actor VideoRenderer {
         return destination
     }
 
+    /// Builds an in-memory editing preview. CoreAnimationTool is deliberately
+    /// absent: AVPlayer only supports video/audio composition and uses the
+    /// shared caption layouts in its synchronized content overlay instead.
+    public func preparePreview(recipe: VideoRecipe, assets: [String: URL]) async throws -> VideoPreviewComposition {
+        try Task.checkCancellation(); try recipe.validate()
+        let limit = min(30, timeout)
+        return try await withThrowingTaskGroup(of: VideoPreviewComposition.self) { group in
+            group.addTask { try await self.makePreview(recipe: recipe, assets: assets) }
+            group.addTask {
+                try await Task.sleep(for: .seconds(limit))
+                throw VideoRenderError.timedOut
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
+    }
+
+    private func makePreview(recipe: VideoRecipe, assets: [String: URL]) async throws -> VideoPreviewComposition {
+        try Task.checkCancellation()
+        let plan = try await build(recipe: recipe, assets: assets, includesText: false)
+        try Task.checkCancellation()
+        let captions = try VideoCaptionRenderer.layout(recipe: recipe, duration: plan.duration)
+        return VideoPreviewComposition(asset: plan.composition.copy() as! AVComposition,
+            videoComposition: plan.video.copy() as! AVVideoComposition,
+            audioMix: plan.audio.copy() as! AVAudioMix, duration: plan.duration, recipe: recipe, captions: captions)
+    }
+
     /// Speech recognition receives the edited timeline, never background music
     /// or ambience. Silent gaps remain in place so cue times stay aligned.
     public func exportSpeechAudio(recipe: VideoRecipe, assets: [String: URL], to destination: URL) async throws -> URL {
@@ -173,7 +200,7 @@ public actor VideoRenderer {
         } onCancel: { asset.cancelLoading() }
     }
 
-    private func build(recipe: VideoRecipe, assets: [String: URL]) async throws -> Plan {
+    private func build(recipe: VideoRecipe, assets: [String: URL], includesText: Bool = true) async throws -> Plan {
         var sources: [String: Loaded] = [:]
         for id in recipe.assetIDs {
             guard let url = assets[id] else { throw VideoRenderError.missingAsset(id) }
@@ -241,7 +268,7 @@ public actor VideoRenderer {
             }
         }
         videoComposition.instructions = instructions
-        if !recipe.texts.isEmpty { videoComposition.animationTool = try Self.textTool(recipe: recipe, duration: cursor) }
+        if includesText, !recipe.texts.isEmpty { videoComposition.animationTool = try Self.textTool(recipe: recipe, duration: cursor) }
         let mix = AVMutableAudioMix()
         mix.inputParameters = audioParts.map { part in
             let parameters = AVMutableAudioMixInputParameters(track: part.track)
@@ -335,51 +362,12 @@ public actor VideoRenderer {
         let frame = CGRect(x: 0, y: 0, width: recipe.width, height: recipe.height)
         let parent = CALayer(), video = CALayer()
         parent.frame = frame; video.frame = frame; parent.addSublayer(video)
-        for value in recipe.texts {
-            guard value.start < duration else { throw VideoRenderError.invalidRecipe("文字显示时间必须位于时间线内。") }
-            let end = min(value.end, duration), font = CTFontCreateWithName(value.resolvedFontName as CFString, value.fontSize, nil)
-            var alignment: CTTextAlignment = value.alignment == .left ? .left : value.alignment == .right ? .right : .center
-            let paragraph = withUnsafePointer(to: &alignment) { pointer in
-                let setting = CTParagraphStyleSetting(spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: pointer)
-                return CTParagraphStyleCreate([setting], 1)
-            }
-            let attributes: [NSAttributedString.Key: Any] = [NSAttributedString.Key(kCTFontAttributeName as String): font,
-                NSAttributedString.Key(kCTForegroundColorAttributeName as String): color(value.colorHex),
-                NSAttributedString.Key(kCTParagraphStyleAttributeName as String): paragraph]
-            let attributed = NSAttributedString(string: value.text, attributes: attributes)
-            let framesetter = CTFramesetterCreateWithAttributedString(attributed as CFAttributedString)
-            let width = value.width * Double(recipe.width)
-            let measured = CTFramesetterSuggestFrameSizeWithConstraints(framesetter, CFRange(), nil,
-                CGSize(width: width, height: .greatestFiniteMagnitude), nil)
-            let height = min(Double(recipe.height) * (1 - value.y), max(value.fontSize * 1.4, ceil(measured.height) + value.fontSize * 0.35))
-            guard let bitmap = CGContext(data: nil, width: max(1, Int(ceil(width))), height: max(1, Int(ceil(height))),
-                bitsPerComponent: 8, bytesPerRow: max(1, Int(ceil(width))) * 4,
-                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw VideoRenderError.exportFailed }
-            bitmap.textMatrix = .identity
-            let path = CGPath(rect: CGRect(x: 0, y: 0, width: width, height: height), transform: nil)
-            CTFrameDraw(CTFramesetterCreateFrame(framesetter, CFRange(), path, nil), bitmap)
-            guard let textImage = bitmap.makeImage() else { throw VideoRenderError.exportFailed }
-            let layer = CALayer()
-            layer.frame = CGRect(x: value.x * Double(recipe.width), y: Double(recipe.height) * (1 - value.y) - height, width: width, height: height)
-            layer.contents = textImage; layer.backgroundColor = value.backgroundHex.map(color)
-            layer.contentsScale = 1; layer.opacity = 0
-            let animation = CAKeyframeAnimation(keyPath: "opacity")
-            let length = end - value.start, edge = min(0.01, length / 4) / length
-            animation.values = [0, 1, 1, 0]; animation.keyTimes = [0, NSNumber(value: edge), NSNumber(value: 1 - edge), 1]
-            animation.beginTime = AVCoreAnimationBeginTimeAtZero + value.start
-            animation.duration = length; animation.fillMode = .both; animation.isRemovedOnCompletion = false
-            layer.add(animation, forKey: "timed-caption"); parent.addSublayer(layer)
+        for caption in try VideoCaptionRenderer.layout(recipe: recipe, duration: duration) {
+            parent.addSublayer(caption.makeLayer())
         }
         return AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: video, in: parent)
     }
 
-    private static func color(_ value: String) -> CGColor {
-        let digits = String(value.dropFirst()), number = UInt64(digits, radix: 16) ?? 0
-        let hasAlpha = digits.count == 8
-        let r = (number >> (hasAlpha ? 24 : 16)) & 255, g = (number >> (hasAlpha ? 16 : 8)) & 255
-        let b = (number >> (hasAlpha ? 8 : 0)) & 255, a = hasAlpha ? number & 255 : 255
-        return CGColor(red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255, alpha: Double(a) / 255)
-    }
     private static func time(_ seconds: Double) -> CMTime { CMTime(seconds: seconds, preferredTimescale: 60_000) }
 
     private func run(_ session: AVAssetExportSession, progress: @escaping @Sendable (Double) -> Void) async throws {

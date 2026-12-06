@@ -11,6 +11,7 @@ final class VideoPlaybackObserver:ObservableObject {
     @Published private(set) var duration=0.0
     @Published private(set) var isPlaying=false
     @Published private(set) var hasPlayer=false
+    private(set) var transportRevision:UInt64=0
     private var lifetime:VideoPlaybackObservationLifetime?
     private weak var observedItem:AVPlayerItem?
     private var generation:UInt64=0
@@ -69,6 +70,7 @@ final class VideoPlaybackObserver:ObservableObject {
     func seek(to seconds:Double) {
         guard seconds.isFinite,let player=lifetime?.player else{return}
         let target=duration>0 ? min(duration,max(0,seconds)):max(0,seconds)
+        transportRevision &+= 1
         seekGeneration &+= 1
         let generation=generation,seek=seekGeneration,item=player.currentItem
         player.seek(to:CMTime(seconds:target,preferredTimescale:600),toleranceBefore:.zero,toleranceAfter:.zero){[weak self,weak player,weak item] _ in
@@ -102,6 +104,7 @@ final class VideoPlaybackObserver:ObservableObject {
             lifetime.itemNotifications.append(NotificationCenter.default.addObserver(forName:name,object:item,queue:.main){[weak self,weak item] _ in
                 Task{@MainActor in
                     guard let self,let item,self.generation==generation,self.itemGeneration==itemGeneration,self.observedItem === item else{return}
+                    if name == .AVPlayerItemTimeJumped{self.transportRevision &+= 1}
                     self.refresh()
                 }
             })

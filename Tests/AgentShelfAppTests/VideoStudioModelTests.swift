@@ -42,21 +42,21 @@ final class VideoStudioModelTests: XCTestCase {
         throw MediaError.invalid("Test lifecycle deadline exceeded")
     }
 
-    func testAQueuedNewProjectCannotClearTheTimelineAfterPreviewWorkHasStarted() async throws {
+    func testAQueuedNewProjectCannotClearTheTimelineAfterAccurateExportHasStarted() async throws {
         let f = try await fixture(), initial = try XCTUnwrap(f.model.project)
-        // open(nil) queues its private switch on MainActor. Starting a render
-        // synchronously before yielding reproduces the old check-then-await gap.
+        // Accurate export still reserves the model before its first await.
+        // Live editing preview deliberately does not block project switching.
         f.model.open(nil)
-        f.model.render(preview: true)
-        XCTAssertTrue(f.model.working)
+        let artifact = try await f.model.exportMovie(to:f.directory.appendingPathComponent("准确导出.mp4"))
         try await waitFor { f.model.error != nil }
         XCTAssertTrue(f.model.error?.contains("等待") == true)
         XCTAssertEqual(f.model.project?.id, initial.id)
         XCTAssertEqual(f.model.recipe.clips.map(\.assetID), [f.asset.id])
-        try await waitFor { !f.model.working }
+        XCTAssertFalse(f.model.working)
         XCTAssertEqual(f.model.project?.id, initial.id)
-        XCTAssertNotNil(f.model.player)
+        try await waitFor { f.model.player != nil && !f.model.previewPreparing }
         XCTAssertTrue(f.model.previewIsCurrent)
+        XCTAssertEqual(artifact.projectID,initial.id)
         let projects = try await f.library.listProjects(kind: .video)
         XCTAssertEqual(projects.count, 1)
     }
@@ -64,14 +64,17 @@ final class VideoStudioModelTests: XCTestCase {
     func testCoverIsRegisteredAgainstTheRenderedRevisionWhenOnlyCoverMetadataHasAdvanced() async throws {
         let f = try await fixture()
         f.model.render(preview: true)
-        try await waitFor { !f.model.working }
+        try await waitFor { !f.model.previewPreparing && f.model.player != nil }
         XCTAssertNil(f.model.error)
+        let firstArtifact=try await f.model.exportCover(to:f.directory.appendingPathComponent("首次封面.png"))
         let rendered = try XCTUnwrap(f.model.project)
+        XCTAssertEqual(firstArtifact.projectRevision,rendered.revision)
         f.model.recipe.coverTime = 0.1
         let flushed = try await f.model.flush()
         let current = try XCTUnwrap(flushed)
         XCTAssertGreaterThan(current.revision, rendered.revision)
         XCTAssertTrue(f.model.previewIsCurrent, "Changing the selected cover time does not change encoded video frames")
+        XCTAssertTrue(f.model.encodedMovieIsCurrent)
 
         let cover = f.directory.appendingPathComponent("封面.png")
         let artifact = try await f.model.exportCover(to: cover)

@@ -134,7 +134,7 @@ final class VideoPlaybackObserverTests:XCTestCase {
         await model.load();_ = try await model.createFromAssets([asset],title:"冻结时间线")
         model.recipe.width=64;model.recipe.height=48;model.recipe.frameRate=20
         _ = try await model.flush();let frozen=model.recipe
-        model.render(preview:true);try await wait({!model.working},timeout:12)
+        model.render(preview:true);try await wait({model.previewIsCurrent && !model.previewPreparing && model.player != nil},timeout:12)
         XCTAssertNil(model.error);let player=try XCTUnwrap(model.player)
         try await ready(model.playback,player)
         XCTAssertEqual(model.timelineRecipe,frozen);XCTAssertEqual(model.timelineDuration,model.playback.duration,accuracy:0.001)

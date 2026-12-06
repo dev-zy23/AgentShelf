@@ -8,16 +8,20 @@ import AgentShelfMedia
 
 @MainActor
 final class VideoStudioViewModel: ObservableObject {
+    typealias PreviewPreparer = @Sendable (VideoRecipe,[String:URL]) async throws -> VideoPreviewComposition
     let library: MediaLibrary
-    @Published var recipe = VideoRecipe() { didSet { scheduleSave() } }
+    @Published var recipe = VideoRecipe() { didSet { recipeChanged(from: oldValue) } }
     @Published var title = "新视频作品" { didSet { scheduleSave() } }
     @Published private(set) var assets: [MediaAsset] = []
     @Published private(set) var projects: [MediaProject] = []
     @Published private(set) var project: MediaProject?
     @Published private(set) var player: AVPlayer? { didSet { playback.attach(player) } }
     let playback = VideoPlaybackObserver()
+    @Published private(set) var livePreview: VideoPreviewComposition?
+    @Published private(set) var previewPreparing = false
+    @Published private(set) var previewError: String?
     @Published private(set) var progress = 0.0
-    @Published private(set) var working = false
+    @Published private(set) var working = false { didSet { if working { invalidatePreviewRequests() } else if oldValue { requestEditingPreview() } } }
     @Published private(set) var phase = ""
     @Published private(set) var recordingStarted: Date?
     @Published private(set) var switching = false
@@ -35,13 +39,28 @@ final class VideoStudioViewModel: ObservableObject {
     private var recordingClipID: String?
     private var recorder: AVAudioRecorder?
     private var recordingURL: URL?
-    private var previewURL: URL?
+    private var encodedMovieURL: URL?
+    private var ownsEncodedMovie = false
+    private var renderedRecipe: VideoRecipe?
     private var previewRecipe: VideoRecipe?
     private var renderedProject: MediaProject?
     private var playbackDurationChanges: AnyCancellable?
+    private let previewPreparer: PreviewPreparer
+    private let previewDebounce: Duration
+    private var previewActive = true
+    private var previewGeneration: UInt64 = 0
+    private var previewContext: UInt64 = 0
+    private var previewLifecycle: UInt64 = 0
+    private var previewJobs: [UUID:Task<Void,Never>] = [:]
+    private var previewJobID: UUID?
+    private var pendingPreviewFocus: (range:ClosedRange<Double>,transport:UInt64)?
+    private var accurateCoverProgressID: UUID?
 
-    init(library: MediaLibrary) {
+    init(library: MediaLibrary, previewPreparer: PreviewPreparer? = nil, previewDebounce: Duration = .milliseconds(250)) {
         self.library = library
+        let previewRenderer = VideoRenderer(timeout: 60)
+        self.previewPreparer = previewPreparer ?? { recipe,assets in try await previewRenderer.preparePreview(recipe:recipe,assets:assets) }
+        self.previewDebounce = previewDebounce
         playbackDurationChanges = playback.$duration.removeDuplicates().dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }
     }
     var recording: Bool { recordingStarted != nil }
@@ -56,6 +75,11 @@ final class VideoStudioViewModel: ObservableObject {
         rendered.coverTime = recipe.coverTime
         return rendered == recipe
     }
+    var encodedMovieIsCurrent: Bool {
+        guard var rendered=renderedRecipe,encodedMovieURL != nil else{return false}
+        rendered.coverTime=recipe.coverTime
+        return rendered==recipe
+    }
     var timelineRecipe: VideoRecipe { player != nil ? previewRecipe ?? recipe : recipe }
     var timelineClipDurations: [Double] {
         timelineRecipe.clips.map { max(0, ($0.trimEnd ?? asset($0.assetID)?.duration ?? 0) - $0.trimStart) / max(0.25, $0.speed) }
@@ -67,12 +91,20 @@ final class VideoStudioViewModel: ObservableObject {
     func asset(_ id: String) -> MediaAsset? { assets.first { $0.id == id } }
 
     func load() async {
-        do { assets = try await library.listAssets(); projects = try await library.listProjects(kind: .video) }
-        catch { self.error = error.localizedDescription }
+        let lifecycle=previewLifecycle,context=previewContext
+        do {
+            let available=try await library.listAssets(),documents=try await library.listProjects(kind:.video)
+            guard lifecycle==previewLifecycle,!Task.isCancelled,!terminating else{return}
+            if context==previewContext {assets=available;projects=documents}
+            previewActive=true;requestEditingPreview(immediate:true)
+        } catch {
+            if lifecycle==previewLifecycle,!Task.isCancelled,!terminating {self.error=error.localizedDescription}
+        }
     }
     func scheduleSave() {
+        autoSave?.cancel(); autoSave = nil
         guard !terminating, !switching, dirty, !recipe.assetIDs.isEmpty || project != nil else { return }
-        autoSave?.cancel()
+        do {try Self.validateEditingDraft(recipe)}catch{return}
         autoSave = Task { [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(600))
@@ -86,6 +118,7 @@ final class VideoStudioViewModel: ObservableObject {
         let previous = saves
         let task = Task { @MainActor [self] in
             _ = try? await previous?.value
+            try Self.validateEditingDraft(value)
             let name = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名视频" : name
             let ids = value.assetIDs.isEmpty ? project?.assetIDs ?? [] : value.assetIDs
             let saved: MediaProject
@@ -130,15 +163,19 @@ final class VideoStudioViewModel: ObservableObject {
     private func switchProject(_ selected: MediaProject?) async throws {
         guard !working else { throw MediaError.invalid("视频正在处理。请等待完成，或先点“取消”再切换作品。") }
         guard !switching, !terminating else { throw MediaError.invalid("正在保存当前视频作品，请稍候。") }
-        switching = true; defer { switching = false }
+        switching = true; previewContext &+= 1; invalidatePreviewRequests()
+        defer { switching = false; requestEditingPreview(immediate:true) }
         _ = try await flush()
         guard !terminating else { throw CancellationError() }
         guard !working else { throw MediaError.invalid("视频正在处理。请等待完成，或先点“取消”再切换作品。") }
         if let selected {
             let latest = try await library.project(id: selected.id)
+            let available = try await library.listAssets()
             guard !terminating else { throw CancellationError() }
             guard !working else { throw MediaError.invalid("视频正在处理。请等待完成，或先点“取消”再切换作品。") }
+            guard try await library.project(id:selected.id)==latest else {throw MediaError.conflict}
             guard latest.kind == .video else { throw MediaError.invalid("这个项目不是视频配方。") }
+            assets = available
             recipe = try latest.decodeRecipe(VideoRecipe.self); title = latest.title; project = latest
         }
         else { recipe = VideoRecipe(); title = "新视频作品"; project = nil }
@@ -167,23 +204,155 @@ final class VideoStudioViewModel: ObservableObject {
         try await finishRecording()
         _ = try? await saves?.value
         guard !recipe.assetIDs.isEmpty || project != nil else { return nil }
+        try Self.validateEditingDraft(recipe)
         return try await persist(recipe: recipe, title: title)
     }
     func prepareForTermination() async throws {
         terminating = true; autoSave?.cancel(); autoSave = nil; player?.pause()
+        previewLifecycle &+= 1
+        invalidatePreviewRequests()
         defer { terminating = false }
         do {
             await selection?.value
             work?.cancel(); await work?.value
+            let previews=Array(previewJobs.values)
+            for job in previews {await job.value}
             _ = try await flush()
+            clearEncodedMovie()
         } catch {
             self.error = error.localizedDescription
             throw error
         }
     }
     private func clearPreview() {
+        invalidatePreviewRequests(); previewContext &+= 1
         player?.pause(); player = nil; previewRecipe = nil; renderedProject = nil
-        if let previewURL { try? FileManager.default.removeItem(at: previewURL) }; previewURL = nil
+        livePreview = nil; previewError = nil; renderedRecipe = nil
+        if ownsEncodedMovie,let encodedMovieURL {try? FileManager.default.removeItem(at:encodedMovieURL)}
+        encodedMovieURL = nil; ownsEncodedMovie = false
+    }
+    private func recipeChanged(from old:VideoRecipe) {
+        scheduleSave()
+        guard !switching,!terminating else{return}
+        var metadataOnly=old;metadataOnly.coverTime=recipe.coverTime
+        if metadataOnly==recipe {
+            if old.coverTime != recipe.coverTime {pendingPreviewFocus=nil;playback.seek(to:recipe.coverTime)}
+            return
+        }
+        pendingPreviewFocus=VideoPreviewEditFocus.range(from:old,to:recipe,assets:assets).map{($0,playback.transportRevision)}
+        requestEditingPreview()
+    }
+    func refreshPreview() {
+        previewActive=true;pendingPreviewFocus=nil
+        requestEditingPreview(immediate:true,force:true)
+    }
+    private func invalidatePreviewRequests() {
+        previewGeneration &+= 1
+        for job in previewJobs.values {job.cancel()}
+        previewJobID=nil;previewPreparing=false
+    }
+    private func requestEditingPreview(immediate:Bool=false,force:Bool=false) {
+        invalidatePreviewRequests()
+        guard previewActive,!terminating,!switching,!working,!recording,!recordingNeedsSave else{return}
+        guard !recipe.clips.isEmpty else {
+            player?.pause();player=nil;livePreview=nil;previewRecipe=nil;previewError=nil;pendingPreviewFocus=nil
+            return
+        }
+        do {try recipe.validate()}catch{previewError=error.localizedDescription;return}
+        if previewIsCurrent,!force {previewError=nil;return}
+        let frozen=recipe,generation=previewGeneration,context=previewContext,id=UUID()
+        let base=livePreview
+        let focus=pendingPreviewFocus
+        previewJobID=id;previewPreparing=true;previewError=nil
+        let task=Task { @MainActor [weak self] in
+            guard let self else{return}
+            defer {
+                previewJobs[id]=nil
+                if previewJobID==id {previewJobID=nil;previewPreparing=false}
+            }
+            do {
+                if !immediate {try await Task.sleep(for:previewDebounce)}
+                try Task.checkCancellation()
+                let prepared:VideoPreviewComposition
+                var captionOnly=false
+                if !force,let base {
+                    var underlying=frozen;underlying.texts=base.recipe.texts;underlying.coverTime=base.recipe.coverTime
+                    captionOnly=underlying==base.recipe
+                }
+                if captionOnly,let base {
+                    let worker=Task.detached(priority:.userInitiated){try Task.checkCancellation();return try base.updatingCaptions(recipe:frozen)}
+                    prepared=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
+                } else {
+                    var urls:[String:URL]=[:]
+                    for assetID in frozen.assetIDs {try Task.checkCancellation();urls[assetID]=try await library.assetURL(id:assetID)}
+                    prepared=try await previewPreparer(frozen,urls)
+                }
+                try Task.checkCancellation()
+                guard previewGeneration==generation,previewContext==context,!switching,!terminating,!working,Self.sameRenderRecipe(recipe,frozen) else{return}
+                guard prepared.duration.isFinite,prepared.duration>0,Self.sameRenderRecipe(prepared.recipe,frozen) else{throw VideoRenderError.unreadableMedia}
+                try await installPreview(prepared,recipe:frozen,generation:generation,context:context,focus:focus)
+            } catch is CancellationError {}
+            catch {
+                if previewGeneration==generation,previewContext==context,!terminating {previewError=error.localizedDescription}
+            }
+        }
+        previewJobs[id]=task
+    }
+    private func installPreview(_ prepared:VideoPreviewComposition,recipe frozen:VideoRecipe,generation:UInt64,context:UInt64,
+                                focus:(range:ClosedRange<Double>,transport:UInt64)?)async throws {
+        let existing=player
+        let current=existing?.currentTime().seconds ?? recipe.coverTime
+        var target=current.isFinite ? max(0,current):0
+        if let focus,focus.transport==playback.transportRevision {
+            let start=min(prepared.duration,max(0,focus.range.lowerBound)),end=min(prepared.duration,focus.range.upperBound)
+            if end>start,(target<start || target>=end) {target=start+min(0.05,(end-start)/2)}
+        }
+        target=min(max(0,prepared.duration-0.001),target)
+        if let existing,existing.currentItem?.asset === prepared.asset {
+            livePreview=prepared;previewRecipe=frozen
+            pendingPreviewFocus=nil
+            if abs(existing.currentTime().seconds-target)>0.002 {playback.seek(to:target)}
+            return
+        }
+        let active=existing ?? AVPlayer(),rate=existing?.rate ?? 0,volume=existing?.volume ?? 1,muted=existing?.isMuted ?? false
+        let previousItem=existing?.currentItem,previousPlan=livePreview,previousRecipe=previewRecipe
+        let item=AVPlayerItem(asset:prepared.asset);item.videoComposition=prepared.videoComposition;item.audioMix=prepared.audioMix
+        item.seekingWaitsForVideoCompositionRendering=false
+        livePreview=prepared;previewRecipe=frozen
+        active.replaceCurrentItem(with:item)
+        active.volume=volume;active.isMuted=muted
+        if player == nil {player=active}
+        // AVPlayer retains the requested rate across a buffering item change.
+        // Set it before awaiting seek, so a user's later pause remains final.
+        active.rate=rate
+        let outcome=await VideoPreviewSeek.wait(start:{completion in
+            active.seek(to:CMTime(seconds:target,preferredTimescale:600),toleranceBefore:.zero,toleranceAfter:.zero,completionHandler:completion)
+        },cancel:{item.cancelPendingSeeks()})
+        guard previewGeneration==generation,previewContext==context,player === active,active.currentItem === item else{return}
+        if outcome == .cancelled {throw CancellationError()}
+        // AVKit/user seeking may supersede our restoration and return false.
+        // Keep the new composition and user's position unless it truly failed.
+        if outcome == .timedOut || item.status == .failed {
+            livePreview=previousPlan;previewRecipe=previousRecipe
+            active.replaceCurrentItem(with:previousItem)
+            if previousItem == nil {player=nil}
+            else {playback.seek(to:current.isFinite ? current:0);active.rate=rate}
+            if outcome == .timedOut {throw VideoRenderError.timedOut}
+            throw VideoRenderError.unreadableMedia
+        }
+        playback.refresh();pendingPreviewFocus=nil
+    }
+    private static func sameRenderRecipe(_ a:VideoRecipe,_ b:VideoRecipe)->Bool {
+        var value=a;value.coverTime=b.coverTime;return value==b
+    }
+    /// Empty timelines are legitimate editing drafts. Validate all other recipe
+    /// fields without persisting a synthetic clip or trapping the user in an
+    /// editor after removing the last picture segment.
+    private static func validateEditingDraft(_ value:VideoRecipe)throws {
+        if !value.clips.isEmpty {try value.validate();return}
+        var check=value
+        check.clips=[VideoClip(assetID:"editing-draft-validation",trimEnd:1)]
+        try check.validate()
     }
     func importMedia() {
         guard !working, !recording, !terminating, !switching else { return }
@@ -292,75 +461,104 @@ final class VideoStudioViewModel: ObservableObject {
         defer { recordingCommit = nil; working = false; phase = "" }
         try await commit.value
     }
-    func cancel() { work?.cancel(); recordingCommit?.cancel() }
+    func cancel() { work?.cancel(); recordingCommit?.cancel(); invalidatePreviewRequests() }
     func render(preview: Bool) {
+        if preview { refreshPreview(); return }
         guard !working, !recording, !terminating, !switching else { return }
-        let frozen = recipe, frozenTitle = title
-        do { try frozen.validate() } catch { self.error = error.localizedDescription; return }
-        let destination: URL
-        if preview { destination = FileManager.default.temporaryDirectory.appendingPathComponent("AgentShelf-VideoPreview-" + UUID().uuidString + ".mp4") }
-        else {
-            let panel = NSSavePanel(); panel.title = "导出 MP4 成品"; panel.allowedContentTypes = [.mpeg4Movie]
-            panel.nameFieldStringValue = (title.isEmpty ? "视频作品" : title) + ".mp4"
-            guard panel.runModal() == .OK, let url = panel.url else { return }; destination = url
-        }
-        autoSave?.cancel(); working = true; phase = preview ? "正在合成准确预览" : "正在导出 MP4"; progress = 0; error = nil
-        work = Task {
-            let access = destination.startAccessingSecurityScopedResource()
-            defer { working = false; phase = ""; if access { destination.stopAccessingSecurityScopedResource() } }
-            do {
-                let snapshot = try await persist(recipe: frozen, title: frozenTitle)
-                var urls: [String: URL] = [:]
-                for id in frozen.assetIDs { urls[id] = try await library.assetURL(id: id) }
-                let result = try await renderer.export(recipe: frozen, assets: urls, to: destination) { [weak self] fraction in
-                    Task { @MainActor in self?.progress = fraction }
-                }
-                player?.pause()
-                if let old = previewURL, old != result { try? FileManager.default.removeItem(at: old) }
-                if preview { previewURL = result } else { previewURL = nil }
-                previewRecipe = frozen; renderedProject = snapshot; player = AVPlayer(url: result)
-                if preview { notice = "已生成与导出一致的画面、字幕和混音预览。" }
-                else {
-                    do { _ = try await library.registerArtifact(file: result, project: snapshot, kind: .video)
-                        notice = "MP4 已保存并加入成品库（作品版本 \(snapshot.revision)）。" }
-                    catch { notice = "MP4 已保存，但成品库登记失败：\(error.localizedDescription)" }
-                    NSWorkspace.shared.activateFileViewerSelecting([result])
-                }
-            } catch is CancellationError { notice = "已取消处理，原件和视频配方仍保留。" }
-            catch { self.error = error.localizedDescription }
+        let frozen=recipe,frozenTitle=title
+        do {try frozen.validate()}catch{self.error=error.localizedDescription;return}
+        let panel=NSSavePanel();panel.title="导出 MP4 成品";panel.allowedContentTypes=[.mpeg4Movie]
+        panel.nameFieldStringValue=(title.isEmpty ? "视频作品":title)+".mp4"
+        guard panel.runModal() == .OK,let output=panel.url else{return}
+        autoSave?.cancel();working=true;phase="正在导出 MP4";progress=0;error=nil
+        work=Task { @MainActor [self] in
+            defer{working=false;phase=""}
+            do {_ = try await performMovieExport(recipe:frozen,title:frozenTitle,to:output);NSWorkspace.shared.activateFileViewerSelecting([output])}
+            catch is CancellationError{notice="已取消处理，原件和视频配方仍保留。"}
+            catch{self.error=error.localizedDescription}
         }
     }
-    func exportCover() {
-        guard !terminating, !switching, !working, player != nil else { error = "请先生成当前配方的预览，再选择封面帧。"; return }
-        guard previewIsCurrent else { error = "配方已变化，请先更新预览以保证封面与成片一致。"; return }
-        let panel = NSSavePanel(); panel.title = "导出封面图片"; panel.allowedContentTypes = [.png]; panel.nameFieldStringValue = title + "-封面.png"
-        guard panel.runModal() == .OK, let output = panel.url else { return }
-        work = Task {
-            do { _ = try await exportCover(to: output); NSWorkspace.shared.activateFileViewerSelecting([output]) }
-            catch is CancellationError { notice = "已取消提取封面，原件和视频配方仍保留。" }
-            catch { self.error = error.localizedDescription }
-        }
+    /// Noninteractive accurate export also preserves the live editing player.
+    @discardableResult func exportMovie(to output:URL) async throws -> MediaArtifact {
+        guard !working,!recording,!switching,!terminating else{throw MediaError.invalid("请先结束当前视频操作。")}
+        let frozen=recipe,frozenTitle=title;try frozen.validate()
+        autoSave?.cancel();working=true;phase="正在导出 MP4";progress=0;error=nil
+        defer{working=false;phase=""}
+        return try await performMovieExport(recipe:frozen,title:frozenTitle,to:output)
     }
-    /// Also used by noninteractive callers/tests. Registration belongs to the
-    /// movie's frozen project revision, even if later metadata was autosaved.
-    @discardableResult func exportCover(to output: URL) async throws -> MediaArtifact {
-        guard !working, !switching, !terminating else { throw MediaError.invalid("请先结束当前视频处理，再导出封面。") }
-        guard previewIsCurrent, let snapshot = renderedProject,
-              let movie = (player?.currentItem?.asset as? AVURLAsset)?.url else {
-            throw MediaError.invalid("请先生成当前配方的预览，再选择封面帧。")
+    private func performMovieExport(recipe frozen:VideoRecipe,title:String,to output:URL) async throws -> MediaArtifact {
+        let access=output.startAccessingSecurityScopedResource();defer{if access{output.stopAccessingSecurityScopedResource()}}
+        let snapshot=try await persist(recipe:frozen,title:title)
+        let result=try await renderer.export(recipe:frozen,assets:assetURLs(for:frozen),to:output){[weak self] fraction in
+            Task{@MainActor in self?.progress=fraction}
         }
-        let time = recipe.coverTime
-        working = true; phase = "正在提取并登记封面"; progress = 0
-        let access = output.startAccessingSecurityScopedResource()
-        defer { working = false; phase = ""; if access { output.stopAccessingSecurityScopedResource() } }
-        let result = try await renderer.exportCover(videoURL: movie, time: time, to: output)
+        rememberEncodedMovie(result,owned:false,recipe:frozen,project:snapshot)
         do {
-            let artifact = try await library.registerArtifact(file: result, project: snapshot, kind: .image)
-            progress = 1; notice = "封面 PNG 已保存并加入成品库（视频作品版本 \(snapshot.revision)）。"
+            let artifact=try await library.registerArtifact(file:result,project:snapshot,kind:.video)
+            notice="MP4 已保存并加入成品库（作品版本 \(snapshot.revision)）。"
             return artifact
         } catch {
-            let message = "封面 PNG 已保存，但未能加入成品库：\(error.localizedDescription)"
-            notice = message
+            let message="MP4 已保存，但成品库登记失败：\(error.localizedDescription)";notice=message
+            throw MediaError.invalid(message)
+        }
+    }
+    private func assetURLs(for value:VideoRecipe) async throws -> [String:URL] {
+        var urls:[String:URL]=[:]
+        for id in value.assetIDs {try Task.checkCancellation();urls[id]=try await library.assetURL(id:id)}
+        return urls
+    }
+    private func rememberEncodedMovie(_ url:URL,owned:Bool,recipe:VideoRecipe,project:MediaProject) {
+        if ownsEncodedMovie,let old=encodedMovieURL,old != url {try? FileManager.default.removeItem(at:old)}
+        encodedMovieURL=url;ownsEncodedMovie=owned;renderedRecipe=recipe;renderedProject=project
+    }
+    private func clearEncodedMovie() {
+        if ownsEncodedMovie,let encodedMovieURL {try? FileManager.default.removeItem(at:encodedMovieURL)}
+        encodedMovieURL=nil;ownsEncodedMovie=false;renderedRecipe=nil;renderedProject=nil
+    }
+    func exportCover() {
+        guard !terminating,!switching,!working,!recipe.clips.isEmpty else{error="请先添加视频片段，再选择封面帧。";return}
+        let panel=NSSavePanel();panel.title="导出封面图片";panel.allowedContentTypes=[.png];panel.nameFieldStringValue=title+"-封面.png"
+        guard panel.runModal() == .OK,let output=panel.url else{return}
+        work=Task {
+            do{_ = try await exportCover(to:output);NSWorkspace.shared.activateFileViewerSelecting([output])}
+            catch is CancellationError{notice="已取消提取封面，原件和视频配方仍保留。"}
+            catch{self.error=error.localizedDescription}
+        }
+    }
+    /// Live compositions are not encoded movies. Build/reuse a separately pinned
+    /// accurate file only when the user explicitly asks for a cover export.
+    @discardableResult func exportCover(to output:URL) async throws -> MediaArtifact {
+        guard !working,!recording,!switching,!terminating else{throw MediaError.invalid("请先结束当前视频处理，再导出封面。")}
+        let frozen=recipe,frozenTitle=title;try frozen.validate()
+        working=true;phase="正在提取并登记封面";progress=0
+        let access=output.startAccessingSecurityScopedResource()
+        defer{working=false;phase="";if access{output.stopAccessingSecurityScopedResource()}}
+        if !encodedMovieIsCurrent || encodedMovieURL.map({!FileManager.default.fileExists(atPath:$0.path)}) != false {
+            phase="正在生成准确封面视频";progress=0
+            let progressID=UUID();accurateCoverProgressID=progressID
+            defer{if accurateCoverProgressID==progressID{accurateCoverProgressID=nil}}
+            let snapshot=try await persist(recipe:frozen,title:frozenTitle)
+            let cache=await library.cacheDirectory.appendingPathComponent("VideoAccurate",isDirectory:true)
+            try MediaFiles.directory(cache)
+            let temporary=cache.appendingPathComponent(UUID().uuidString+".mp4")
+            let movie=try await renderer.export(recipe:frozen,assets:assetURLs(for:frozen),to:temporary){[weak self] fraction in
+                Task{@MainActor in
+                    guard let self,self.accurateCoverProgressID==progressID else{return}
+                    self.progress=fraction
+                }
+            }
+            accurateCoverProgressID=nil
+            rememberEncodedMovie(movie,owned:true,recipe:frozen,project:snapshot)
+        }
+        phase="正在提取并登记封面";progress=0
+        guard let movie=encodedMovieURL,let snapshot=renderedProject else{throw VideoRenderError.unreadableMedia}
+        let result=try await renderer.exportCover(videoURL:movie,time:frozen.coverTime,to:output)
+        do {
+            let artifact=try await library.registerArtifact(file:result,project:snapshot,kind:.image)
+            progress=1;notice="封面 PNG 已保存并加入成品库（视频作品版本 \(snapshot.revision)）。"
+            return artifact
+        } catch {
+            let message="封面 PNG 已保存，但未能加入成品库：\(error.localizedDescription)";notice=message
             throw MediaError.invalid(message)
         }
     }
@@ -370,6 +568,7 @@ final class VideoStudioViewModel: ObservableObject {
         if time.isFinite { recipe.coverTime = max(0, time) }
     }
     func leave() {
+        previewLifecycle &+= 1;previewActive=false;invalidatePreviewRequests()
         player?.pause()
         autoSave?.cancel(); autoSave = nil
         Task { do { _ = try await flush() } catch { self.error = error.localizedDescription } }
@@ -438,10 +637,13 @@ struct VideoStudioView: View {
     }
     @ViewBuilder private var videoPreview: some View {
         if let player = model.player {
-            NativeVideoPlayer(player: player)
+            NativeVideoPlayer(player: player, preview: model.livePreview)
+        } else if model.previewPreparing {
+            ProgressView("正在准备视频预览…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ContentUnavailableView(model.recipe.clips.isEmpty ? "导入视频，开始制作" : "生成预览查看效果",
-                systemImage: "film.stack", description: Text("添加片段与音轨，再生成准确预览。"))
+            ContentUnavailableView(model.recipe.clips.isEmpty ? "导入视频，开始制作" : "预览暂未就绪",
+                systemImage: "film.stack", description: Text(model.recipe.clips.isEmpty ? "添加片段与音轨，修改后自动预览。" : "检查下方提示，或点击“刷新预览”重试。"))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -493,8 +695,13 @@ struct VideoStudioView: View {
                     if let subtitleTools { SubtitleToolsView(model: subtitleTools) }
                 }
             }
-            if !model.previewIsCurrent, model.player != nil {
-                Text("配方已更新；生成预览后查看新效果。").font(.caption)
+            if model.previewPreparing {
+                HStack(spacing: 6) { ProgressView().controlSize(.small); Text("正在更新预览…") }.font(.caption)
+            } else if let previewError = model.previewError {
+                HStack(alignment: .top, spacing: 6) {
+                    Text("预览未更新：" + previewError).frame(maxWidth: .infinity, alignment: .leading)
+                    Button("重试") { model.refreshPreview() }.disabled(model.working || model.recording)
+                }.font(.caption)
             }
             status.font(.caption)
         }.controlSize(.small).disabled(model.switching)
@@ -504,7 +711,8 @@ struct VideoStudioView: View {
             if !embedded { Button("另存作品") { model.save(asNew: true) }.disabled(model.recipe.assetIDs.isEmpty || model.working) }
     }
     @ViewBuilder private var renderControls: some View {
-            Button("生成预览") { model.render(preview: true) }.disabled(model.recipe.clips.isEmpty || model.working || model.recording)
+            Button("刷新预览") { model.refreshPreview() }
+                .help("修改会自动更新预览；此按钮重新读取当前编辑结果。").disabled(model.recipe.clips.isEmpty || model.working || model.recording)
             Button("导出 MP4…") { model.render(preview: false) }.buttonStyle(.borderedProminent)
                 .disabled(model.recipe.clips.isEmpty || model.working || model.recording)
     }

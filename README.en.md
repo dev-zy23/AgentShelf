@@ -5,19 +5,19 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">Create locally. Edit your website. Work with your agent.</p>
-<p align="center"><strong>0.2.7 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.2.8 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 
 AgentShelf is a native Mac workspace for creative projects, direct website editing and saved agent conversations. Keep images, video clips and social copy in one local project; edit a website from GitHub or a local folder; and hand revision-checked work to an agent through the shared CLI. The current interface is in Simplified Chinese.
 
-**0.2.7**: Video titles and captions can select installed fonts through the same picker as image text. Font size, color and position remain editable. Includes the synchronized playhead, larger preview and fades for clip video and original audio.
+**0.2.8**: Video text, clip and audio edits automatically update the editing preview. Caption styling requires no re-encoding; clip geometry and mixing share the export rules. Updates retain playback position and state, while exports and covers use the full rendered movie.
 
 ## Features
 
 - **Shared creative projects**: collect local media, switch between the three tabs and reuse originals or rendered artifacts. Original files, editable recipes and exported results are stored separately. Revision checks protect GUI and Agent edits from silently overwriting each other.
 - **Agent collaboration**: 28 shared tools through local stdio MCP and JSON CLI. Import originals, create/edit/render image and video documents, import/export SRT, return edited media/covers, edit platform drafts and export packages. The workspace menu provides connection configuration and local interface usage statistics. See the [interface contract and usage record](docs/agent-interfaces.md) (Chinese).
 - **Image processing**: exposure, brightness, white balance, highlights/shadows, color and sharpness; presets, original comparison, crop/rotate, local selections, blur, clone repair and text layers. Recipes support autosave and undo; PNG/JPEG exports preserve the imported originals.
-- **Video processing**: order, trim, split, change speed, crop and rotate multiple clips. Add timed titles/captions, narration, ambience and music; adjust gains and fades, and lower music during narration. Record or import narration, generate a composed preview, and export MP4 and a cover image.
+- **Video processing**: order, trim, split, change speed, crop and rotate multiple clips. Add timed titles/captions, narration, ambience and music; adjust gains and fades, and lower music during narration. Record or import narration, see edits automatically in the preview, and export MP4 and a cover image.
 - **Subtitles**: import SRT as additional editable timed text and export timed text to SRT. Optional Chinese recognition uses an explicitly configured local whisper.cpp executable and multilingual model; it is not included or downloaded by the app.
 - **Social preview**: paste AI-generated copy, keep separate Douyin / WeChat Channels / Xiaohongshu drafts, edit title/body/topics and arrange images or a video/cover, then view a simulated phone preview. Export a local text-and-material package. No platform account, upload or automatic publishing is involved.
 - **Edit on the page**: double-click visible website text, or click mapped fields in compatible templates, while preserving the original page structure; switch between editing and preview modes.
@@ -49,7 +49,7 @@ The script builds for the current Mac's architecture and writes these artifacts 
 | `AgentShelf.app` | Native app, including `Contents/Helpers/agentshelf` |
 | `agentshelf` | Standalone CLI for terminals, scripts and agents |
 | `AgentShelf_AgentShelfWebsite.bundle` | Website resources for the standalone CLI; keep beside the CLI when moving it |
-| `AgentShelf-0.2.7-macOS-<architecture>.zip` | App archive generated with `--zip` |
+| `AgentShelf-0.2.8-macOS-<architecture>.zip` | App archive generated with `--zip` |
 
 Local build artifacts use ad-hoc signing. The script does not perform Developer ID signing or Apple notarization.
 
@@ -59,7 +59,7 @@ Local build artifacts use ad-hoc signing. The script does not perform Developer 
 
 1. Select **创作项目**, click **新建项目** (New project), then **添加图片 / 视频…** (Add images / videos). Select several files at once, including a mixture of images and videos. Imports create private managed copies; your source files stay unchanged.
 2. In **图片处理**, use the image strip to select each image. Adjust light/color, crop or rotate, add local edits and text, compare with **看原图** (Show original), and use **导出成品…** (Export result) for a new PNG/JPEG. Adjustments cannot recreate lighting or detail absent from the original.
-3. In **视频处理**, arrange clips and independent audio tracks. Edit timing, crop, rotation, volume and fades; add titles or subtitles; then generate the composed preview or export MP4. Narration recording requires microphone access: macOS requests permission on first use. If access is denied, enable it in System Settings → Privacy & Security → Microphone, or import an existing narration file.
+3. In **视频处理**, arrange clips and independent audio tracks. Edit timing, crop, rotation, volume and fades, or add titles and subtitles; the preview updates automatically. Editing a caption outside its display range moves the playhead into that caption. Use **刷新预览** (Refresh preview) to retry a failed update, or export MP4 for the rendered file. Narration recording requires microphone access: macOS requests permission on first use. If access is denied, enable it in System Settings → Privacy & Security → Microphone, or import an existing narration file.
 4. In **社交媒体预览**, choose the platform and image/video format, paste your copy and add materials. Reorder images, or select a video with an optional cover; switch the phone mockup between feed and detail. **复制文案** (Copy text) copies title/body/topics. **导出素材包** (Export material package) creates a new folder with copied materials, plain text and a manifest using relative filenames.
 5. Use **保存项目** (Save project) and the project selector to return to the same linked work later. **交给 Agent** (Hand to Agent) copies the shared project ID and CLI instructions. Saved image/video outputs appear as reusable artifacts; a recipe alone is not an exported media file.
 
