@@ -279,6 +279,7 @@ final class ImageStudioModel: ObservableObject {
     private var history: [ImageRecipe] = [], future: [ImageRecipe] = []
     private var lastGroup = "", lastChange = Date.distantPast, dirty = false
     var canUndo: Bool { !history.isEmpty }
+    var hasUnsavedChanges: Bool { project != nil && dirty }
     var canRedo: Bool { !future.isEmpty }
     var selectedText: ImageTextLayer? { recipe.textLayers.first { $0.id == selectedTextID } }
     init(library: MediaLibrary) { self.library = library }

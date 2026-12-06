@@ -2,6 +2,7 @@
 import Foundation
 import CryptoKit
 import Darwin
+import AVFoundation
 import AgentShelfCore
 
 /// Shared GUI/CLI/MCP business operations. Usage accounting belongs to callers.
@@ -40,9 +41,11 @@ public actor CreativeAgentService {
         return [
             tool("list_projects","按可选名称片段列出创作项目；重名返回列表，写操作使用 ID。",["query":string]),
             tool("create_project","新建带初始内容草稿的创作项目。",["title":string,"idempotency_key":string],["title"]),
-            tool("get_project","读取创作项目及其准确修订号。",["project_id":string],["project_id"]),
+            tool("get_project","读取创作项目、准确修订号和已关联的视频配方；视频素材与时间线是不同对象。",["project_id":string],["project_id"]),
             tool("list_assets","列出全部或指定项目的原件及真实本机路径。",["project_id":string]),
-            tool("import_asset","复制并登记原件，再按项目修订关联；不修改原文件。",["path":string,"project_id":string,"expected_revision":revision,"idempotency_key":string],["path","project_id","expected_revision"]),
+            tool("import_asset","复制并登记原件，再按项目修订关联；首个视频自动建立时间线，已有剪辑不自动追加或修改。",["path":string,"project_id":string,"expected_revision":revision,"idempotency_key":string],["path","project_id","expected_revision"]),
+            tool("create_video_project","为已有视频原件建立初始时间线；已有合法时间线原样返回，不覆盖剪辑。",["project_id":string,"expected_revision":revision,"title":string,"idempotency_key":string],["project_id","expected_revision"]),
+            tool("attach_video_project","把准确修订的视频配方关联到创作项目；素材必须属于项目，不替换已关联的其他时间线。",["project_id":string,"expected_revision":revision,"video_project_id":string,"video_revision":revision,"idempotency_key":string],["project_id","expected_revision","video_project_id","video_revision"]),
             tool("list_drafts","列出项目的全部内容草稿。",["project_id":string],["project_id"]),
             tool("create_draft","创建并关联新的内容草稿，保留已有草稿。",["project_id":string,"expected_revision":revision,"platform":platform,"format":format,"title":string,"body":string,"idempotency_key":string],["project_id","expected_revision","platform","format"]),
             tool("get_draft","读取内容草稿及其准确修订号。",["draft_id":string],["draft_id"]),
@@ -109,7 +112,10 @@ public actor CreativeAgentService {
                 _ = await Task.detached {try? await store.remove(id:draft.id,expectedRevision:draft.revision)}.value
                 throw error
             }
-        case "get_project":return .object(["project":try MediaJSON(await projects.load(id:a.string("project_id")))])
+        case "get_project":
+            let project=try await projects.load(id:a.string("project_id"))
+            let video=try await project.videoProjectID.mapAsync{try await validatedVideoProject(id:$0,project:project)}
+            return .object(["project":try MediaJSON(project),"video_project":try video.map{try MediaJSON($0)} ?? .null])
         case "list_assets":
             let project=try await a.optionalString("project_id").mapAsync{try await projects.load(id:$0)}
             let all=try await library.listAssets(),byID=Dictionary(uniqueKeysWithValues:all.map{($0.id,$0)})
@@ -118,6 +124,8 @@ public actor CreativeAgentService {
             for asset in values {results.append(AssetResult(asset:asset,path:try await library.assetURL(id:asset.id).path))}
             return .object(["assets":try MediaJSON(results)])
         case "import_asset":return try await importAsset(a,inputFileHash:inputFileHash)
+        case "create_video_project":return try await ensureVideoProject(projectID:a.string("project_id"),expectedRevision:a.revision(),title:a.optionalString("title"))
+        case "attach_video_project":return try await attachVideoProject(a)
         case "list_drafts":
             let project=try await projects.load(id:a.string("project_id"))
             var drafts:[PublicationDraft]=[];for id in project.allPublicationDraftIDs{drafts.append(try await publications.load(id:id))}
@@ -144,15 +152,144 @@ public actor CreativeAgentService {
         var project=try await checkedProject(a)
         let asset=try await library.importAsset(from:a.file())
         var result:MediaJSON = .object(["asset":try MediaJSON(asset),"attached":.bool(false)])
+        var preparedVideo:MediaProject?
         do {
             guard inputFileHash == nil || inputFileHash==asset.sha256 else{throw AgentServiceError.invalidArguments("文件在请求校验后发生变化，已保留完整导入副本但未关联项目。")}
             result = .object(["asset":try MediaJSON(AssetResult(asset:asset,path:try await library.assetURL(id:asset.id).path)),"attached":.bool(false)])
             if !project.assetIDs.contains(asset.id){project.assetIDs.append(asset.id)}
+            if asset.kind == .video {
+                let created=project.videoProjectID == nil
+                let video:MediaProject
+                if let id=project.videoProjectID {video=try await validatedVideoProject(id:id,project:project)}
+                else {
+                    video=try await makeDefaultVideoProject(project:project,title:nil)
+                    project.videoProjectID=video.id
+                }
+                preparedVideo=video
+                guard case .object(var fields)=result else{throw MediaError.disk}
+                fields["video_project"]=try MediaJSON(video);fields["video_project_created"] = .bool(created);result = .object(fields)
+            }
             try await beforeAttachment?()
+            if let video=preparedVideo {guard try await library.project(id:video.id)==video else{throw MediaError.conflict}}
             let saved=try await projects.save(project,expectedRevision:project.revision)
             guard case .object(var fields)=result else{throw MediaError.disk};fields["attached"] = .bool(true);fields["project"] = try MediaJSON(saved)
             return .object(fields)
         } catch {throw AgentServiceError.partialFailure(message:"原件已完整导入，但未能关联到项目：\(error.localizedDescription)",result:result)}
+    }
+
+    /// Repair historical material-only projects using the same operation as the
+    /// Agent tool. A linked timeline is validated and returned without a write.
+    public func ensureVideoProject(projectID:String,expectedRevision:Int,title:String?=nil)async throws->MediaJSON {
+        try Task.checkCancellation()
+        var project=try await projects.load(id:projectID)
+        guard expectedRevision>0,project.revision==expectedRevision else{throw MediaError.conflict}
+        if let id=project.videoProjectID {
+            let video=try await validatedVideoProject(id:id,project:project)
+            try Task.checkCancellation()
+            return try videoResult(project:project,video:video,created:false,attached:true)
+        }
+        let baseline=project
+        let video=try await makeDefaultVideoProject(project:project,title:title)
+        do {
+            project.videoProjectID=video.id
+            try await beforeAttachment?()
+            guard try await library.project(id:video.id)==video else{throw MediaError.conflict}
+            let saved=try await projects.save(project,expectedRevision:expectedRevision)
+            return try videoResult(project:saved,video:video,created:true,attached:true)
+        } catch {
+            throw AgentServiceError.partialFailure(message:"初始视频配方已保存，但未能关联到创作项目，请按回执核对后再关联：\(error.localizedDescription)",
+                result:try videoResult(project:baseline,video:video,created:true,attached:false))
+        }
+    }
+
+    private func attachVideoProject(_ a:Arguments)async throws->MediaJSON {
+        var project=try await checkedProject(a)
+        let id=try a.string("video_project_id"),revision=try a.revision("video_revision")
+        if let current=project.videoProjectID,current != id {
+            throw AgentServiceError.invalidArguments("创作项目已经关联另一条视频时间线；为保留现有剪辑，本操作不会替换它。请先读取 get_project 核对。")
+        }
+        let video=try await validatedVideoProject(id:id,project:project,expectedRevision:revision)
+        if project.videoProjectID==id {
+            try Task.checkCancellation()
+            return try videoResult(project:project,video:video,created:false,attached:true)
+        }
+        let baseline=project
+        do {
+            project.videoProjectID=id
+            try await beforeAttachment?()
+            // The target may be edited independently while waiting at the
+            // attachment boundary. Never attach a revision we did not validate.
+            guard try await library.project(id:id)==video else{throw MediaError.conflict}
+            let saved=try await projects.save(project,expectedRevision:project.revision)
+            return try videoResult(project:saved,video:video,created:false,attached:true)
+        } catch {
+            throw AgentServiceError.partialFailure(message:"视频配方仍已保留，但未能关联到创作项目：\(error.localizedDescription)",
+                result:try videoResult(project:baseline,video:video,created:false,attached:false))
+        }
+    }
+
+    private func videoResult(project:CreativeProject,video:MediaProject,created:Bool,attached:Bool)throws->MediaJSON {
+        .object(["project":try MediaJSON(project),"video_project":try MediaJSON(video),"created":.bool(created),"attached":.bool(attached)])
+    }
+    private func makeDefaultVideoProject(project:CreativeProject,title:String?)async throws->MediaProject {
+        let name=title ?? project.title
+        guard !name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,name.utf8.count<=1024,!name.contains("\0") else{throw AgentServiceError.invalidArguments("视频项目名称不能为空或超过 1024 字节。")}
+        let all=try await library.listAssets(),byID=Dictionary(uniqueKeysWithValues:all.map{($0.id,$0)})
+        var videos:[MediaAsset]=[]
+        for id in project.assetIDs {
+            guard let asset=byID[id] else{throw MediaError.notFound}
+            if asset.kind == .video {
+                _ = try await library.assetURL(id:id)
+                guard let duration=asset.duration,duration.isFinite,duration>0 else{throw VideoRenderError.unreadableMedia}
+                videos.append(asset)
+            }
+        }
+        guard !videos.isEmpty else{throw AgentServiceError.invalidArguments("项目中还没有视频原件；仅有图片或音频时不能创建视频时间线。请先用 import_asset 导入视频。")}
+        let recipe=VideoRecipe(clips:videos.map{VideoClip(assetID:$0.id,trimEnd:$0.duration)})
+        try recipe.validate()
+        let total=videos.reduce(0){$0+($1.duration ?? 0)}
+        guard total.isFinite,total<=86_400 else{throw VideoRenderError.invalidRecipe("时间线超过可处理范围。")}
+        try Task.checkCancellation()
+        return try await library.createProject(title:name,kind:.video,assetIDs:recipe.assetIDs,recipe:recipe)
+    }
+    private func validatedVideoProject(id:String,project:CreativeProject,expectedRevision:Int?=nil)async throws->MediaProject {
+        let video=try await library.project(id:id)
+        if let expectedRevision,video.revision != expectedRevision{throw MediaError.conflict}
+        guard video.kind == .video,video.revision>0,video.revision<Int.max,
+              !video.title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,video.title.utf8.count<=1024,
+              video.createdAt.timeIntervalSince1970.isFinite,video.updatedAt.timeIntervalSince1970.isFinite else{throw AgentServiceError.invalidArguments("目标必须是有效的视频配方项目。")}
+        let recipe=try video.decodeRecipe(VideoRecipe.self);try recipe.validate()
+        guard try MediaJSON(recipe)==video.recipe,Set(video.assetIDs)==Set(recipe.assetIDs),video.assetIDs.count==Set(video.assetIDs).count,
+              Set(recipe.assetIDs).isSubset(of:Set(project.assetIDs)) else{throw AgentServiceError.invalidArguments("视频配方含未知字段、不一致的原件引用，或使用了创作项目之外的素材。")}
+        let all=try await library.listAssets(),byID=Dictionary(uniqueKeysWithValues:all.map{($0.id,$0)})
+        func source(_ id:String)throws->MediaAsset {
+            guard let asset=byID[id] else{throw VideoRenderError.missingAsset(id)};return asset
+        }
+        func duration(_ asset:MediaAsset,start:Double,end:Double?)throws->Double {
+            guard let available=asset.duration,available.isFinite,available>0,start<available,(end ?? available)<=available+0.001 else{throw AgentServiceError.invalidArguments("视频配方的截取范围超过原件真实时长。")}
+            return (end ?? available)-start
+        }
+        var timelineDuration=0.0
+        for clip in recipe.clips {
+            try Task.checkCancellation()
+            let asset=try source(clip.assetID)
+            guard asset.kind == .video else{throw AgentServiceError.invalidArguments("画面片段必须引用视频原件。")}
+            _ = try await library.assetURL(id:asset.id)
+            timelineDuration += try duration(asset,start:clip.trimStart,end:clip.trimEnd)/clip.speed
+        }
+        guard timelineDuration.isFinite,timelineDuration>0,timelineDuration<=86_400 else{throw VideoRenderError.invalidRecipe("时间线超过可处理范围。")}
+        for clip in recipe.audioClips {
+            try Task.checkCancellation()
+            let asset=try source(clip.assetID)
+            guard asset.kind == .audio || asset.kind == .video,clip.start<timelineDuration else{throw AgentServiceError.invalidArguments("独立音轨必须引用带声音的音视频原件，且起点位于时间线内。")}
+            _ = try duration(asset,start:clip.trimStart,end:clip.trimEnd)
+            let url=try await library.assetURL(id:asset.id)
+            let media=AVURLAsset(url:url)
+            let tracks=try await media.loadTracks(withMediaType:.audio)
+            guard !tracks.isEmpty else{throw AgentServiceError.invalidArguments("独立音轨引用的原件没有可读取的声音轨道。")}
+        }
+        guard try await library.project(id:id)==video else{throw MediaError.conflict}
+        return video
     }
     private func createDraft(_ a:Arguments) async throws -> MediaJSON {
         var project=try await checkedProject(a)
@@ -374,8 +511,8 @@ public actor CreativeAgentService {
             guard case .array(let values)=fields[key] else{throw AgentServiceError.invalidArguments("\(key) 必须是字符串数组。")}
             return try values.map{guard case .string(let value)=$0,!value.contains("\0") else{throw AgentServiceError.invalidArguments("\(key) 必须是字符串数组。")};return value}
         }
-        func revision()throws->Int {
-            guard case .number(let value)=fields["expected_revision"],value.isFinite,value.rounded()==value,value>=1,value<Double(Int.max) else{throw AgentServiceError.invalidArguments("expected_revision 必须是当前的正整数修订号。")};return Int(value)
+        func revision(_ key:String="expected_revision")throws->Int {
+            guard case .number(let value)=fields[key],value.isFinite,value.rounded()==value,value>=1,value<Double(Int.max) else{throw AgentServiceError.invalidArguments("\(key) 必须是当前的正整数修订号。")};return Int(value)
         }
         func file()throws->URL {
             let path=try string("path")

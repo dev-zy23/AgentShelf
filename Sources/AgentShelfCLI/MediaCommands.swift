@@ -3,38 +3,54 @@ import AgentShelfCore
 import AgentShelfMedia
 
 enum MediaCommands {
-    static func run(_ args: [String]) async throws {
+    static func run(_ args: [String], library: MediaLibrary = MediaLibrary(),
+                    projects: CreativeProjectStore = CreativeProjectStore(), gateway: AgentGateway? = nil,
+                    output: (@Sendable (Data) throws -> Void)? = nil) async throws {
         guard let command=args.first, command != "--help", command != "help" else { print(help); return }
-        let o=try ParsedArguments(Array(args.dropFirst()), values:["--asset","--title","--file","--revision","--output","--format","--kind"],flags:["--json"])
-        let library=MediaLibrary()
+        let o=try ParsedArguments(Array(args.dropFirst()), values:["--asset","--title","--file","--revision","--output","--format","--kind","--project","--project-revision"],flags:["--json"])
+        if command != "create", o.has("--project") || o.has("--project-revision") {
+            throw MediaError.invalid("--project 与 --project-revision 只用于 media create。")
+        }
+        func emit<T: Encodable>(_ value: T) throws {
+            if let output {
+                let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                try output(encoder.encode(value))
+            } else { try json(value) }
+        }
         switch command {
         case "import":
             try o.requirePositionals(1)
-            try json(await library.importAsset(from:url(o.positionals[0])))
+            try emit(await library.importAsset(from:url(o.positionals[0])))
         case "assets":
-            try o.requirePositionals(0); try json(await library.listAssets())
+            try o.requirePositionals(0); try emit(await library.listAssets())
         case "asset":
             try o.requirePositionals(1)
             guard let asset=try await library.listAssets().first(where:{$0.id==o.positionals[0]}) else{throw MediaError.notFound}
-            try json(AssetInspection(asset:asset,filePath:await library.assetURL(id:asset.id).path))
+            try emit(AssetInspection(asset:asset,filePath:await library.assetURL(id:asset.id).path))
         case "artifacts":
-            try o.requirePositionals(0); try json(await library.listArtifacts())
+            try o.requirePositionals(0); try emit(await library.listArtifacts())
         case "artifact":
             try o.requirePositionals(1)
             guard let artifact=try await library.listArtifacts().first(where:{$0.id==o.positionals[0]}) else{throw MediaError.notFound}
-            try json(ArtifactInspection(artifact:artifact,filePath:await library.artifactURL(id:artifact.id).path))
+            try emit(ArtifactInspection(artifact:artifact,filePath:await library.artifactURL(id:artifact.id).path))
         case "projects":
             try o.requirePositionals(0)
             let kind:MediaKind?
             if let raw=o.values["--kind"] {guard let value=MediaKind(rawValue:raw) else{throw MediaError.invalid("--kind 需要 image、video 或 audio。")};kind=value}else{kind=nil}
-            try json(await library.listProjects(kind:kind))
+            try emit(await library.listProjects(kind:kind))
         case "show", "context":
             try o.requirePositionals(1);let project=try await library.project(id:o.positionals[0])
-            if command=="show" {try json(project)}else {
+            if command=="show" {try emit(project)}else {
+                let associationHelp = project.kind == .video ? """
+                这是独立视频剪辑文档；只有关联到创作项目后才会出现在该项目的剪辑时间线中。
+                关联：agentshelf agent call attach_video_project --stdin --json
+                参数：project_id、expected_revision、video_project_id（本ID）、video_revision（本修订）
+                """ : "这是独立媒体编辑文档，创作项目通过关联引用管理原件与编辑结果。"
                 print("""
                 请检查这个本机媒体项目，再修改配方或导出；保留原件。
                 项目ID：\(project.id)
                 项目类型：\(project.kind.rawValue)
+                \(associationHelp)
                 预期修订：\(project.revision)
                 读取：agentshelf media show \(project.id) --json
                 更新：agentshelf media update \(project.id) --revision \(project.revision) --file recipe.json --json
@@ -44,8 +60,24 @@ enum MediaCommands {
             }
         case "create":
             try o.requirePositionals(0)
+            let association: (id: String, revision: Int)?
+            if o.has("--project") || o.has("--project-revision") {
+                guard let id = o.values["--project"], let raw = o.values["--project-revision"], let revision = Int(raw), revision > 0 else {
+                    throw MediaError.invalid("关联创作项目需要同时提供 --project 创作项目ID 与 --project-revision 当前修订号。")
+                }
+                association = (id, revision)
+            } else { association = nil }
             guard let assetID=o.values["--asset"] else{throw MediaError.invalid("请用 --asset 指定已导入的图片或视频。")}
             guard let asset=try await library.listAssets().first(where:{$0.id==assetID}) else{throw MediaError.notFound}
+            let parent: CreativeProject?
+            if let association {
+                guard asset.kind == .video else { throw MediaError.unsupported("--project 关联仅支持视频剪辑文档，图片请在创作项目中逐张精修。") }
+                let current = try await projects.load(id: association.id)
+                guard current.revision == association.revision else { throw MediaError.conflict }
+                guard current.videoProjectID == nil else { throw MediaError.invalid("该创作项目已有剪辑时间线；请读取现有文档继续编辑，不创建或替换其他时间线。") }
+                guard current.assetIDs.contains(asset.id) else { throw MediaError.invalid("所选视频原件不属于该创作项目，请先通过 import_asset 关联素材。") }
+                parent = current
+            } else { parent = nil }
             let result:MediaProject
             if asset.kind == .image {
                 let recipe=try o.values["--file"].map{try imageRecipe(url($0))} ?? ImageRecipe()
@@ -53,9 +85,28 @@ enum MediaCommands {
             } else if asset.kind == .video {
                 let recipe=try o.values["--file"].map{try videoRecipe(url($0))} ?? VideoRecipe(clips:[VideoClip(assetID:assetID)])
                 try recipe.validate()
+                if let parent { try await validateAssociationRecipe(recipe, parent: parent, library: library) }
                 result=try await library.createProject(title:o.values["--title"] ?? asset.displayName,kind:.video,assetIDs:recipe.assetIDs,recipe:recipe)
             } else {throw MediaError.unsupported("声音素材请作为视频配方中的独立音轨使用。")}
-            try json(result)
+            if let association {
+                let shared = gateway ?? AgentGateway(service: CreativeAgentService(library: library, projects: projects))
+                let linked: MediaJSON
+                do {
+                    linked = try await shared.invoke("attach_video_project", arguments: .object([
+                        "project_id": .string(association.id), "expected_revision": .number(Double(association.revision)),
+                        "video_project_id": .string(result.id), "video_revision": .number(Double(result.revision))
+                    ]), transport: "cli")
+                } catch {
+                    let failure = AgentFailure(error)
+                    var saved: [String: MediaJSON] = ["video_project": try MediaJSON(result), "created": .bool(true), "attached": .bool(false)]
+                    if case .object(let details) = failure.result { for (key, value) in details { saved[key] = value } }
+                    throw AgentServiceError.partialFailure(message: "独立视频剪辑文档已创建（ID：\(result.id)），但关联结果未确认。请保留此 ID，读取创作项目核对后再关联，不要重复创建。\(failure.message)", result: .object(saved))
+                }
+                if case .object(var response) = linked {
+                    response["created"] = .bool(true)
+                    try emit(MediaJSON.object(response))
+                } else { try emit(linked) }
+            } else { try emit(result) }
         case "update":
             try o.requirePositionals(1)
             guard let path=o.values["--file"],let raw=o.values["--revision"],let revision=Int(raw),revision>0 else {
@@ -67,7 +118,7 @@ enum MediaCommands {
             else if project.kind == .video {let recipe=try videoRecipe(url(path));try project.setRecipe(recipe);project.assetIDs=recipe.assetIDs}
             else{throw MediaError.unsupported("此项目尚无编辑配方。") }
             if let title=o.values["--title"]{project.title=title}
-            try json(await library.saveProject(project,expectedRevision:revision))
+            try emit(await library.saveProject(project,expectedRevision:revision))
         case "render":
             try o.requirePositionals(1)
             guard let path=o.values["--output"] else{throw MediaError.invalid("请用 --output 指定一个尚不存在的成品文件。")}
@@ -87,7 +138,7 @@ enum MediaCommands {
                 var assets:[String:URL]=[:];for id in recipe.assetIDs{assets[id]=try await library.assetURL(id:id)}
                 output=try await VideoRenderer().export(recipe:recipe,assets:assets,to:url(path))
             } else{throw MediaError.unsupported("此项目没有可用渲染器。")}
-            do{try json(await library.registerArtifact(file:output,project:project,kind:project.kind))}
+            do{try emit(await library.registerArtifact(file:output,project:project,kind:project.kind))}
             catch{throw MediaError.invalid("成品文件已保存，但素材库登记失败，请保留文件并重新读取项目核对。")}
         case "cover":
             try o.requirePositionals(1)
@@ -98,8 +149,16 @@ enum MediaCommands {
             guard let artifact=try await library.listArtifacts().first(where:{$0.projectID==project.id && $0.projectRevision==project.revision && $0.kind == .video}) else{throw MediaError.invalid("请先导出当前修订的视频，再导出对应封面。")}
             let source=try await library.artifactURL(id:artifact.id)
             let result=try await VideoRenderer().exportCover(videoURL:source,time:recipe.coverTime,to:url(path))
-            try json(await library.registerArtifact(file:result,project:project,kind:.image))
+            try emit(await library.registerArtifact(file:result,project:project,kind:.image))
         default: throw MediaError.invalid("未知 media 命令，请运行 agentshelf media --help。")
+        }
+    }
+    private static func validateAssociationRecipe(_ recipe: VideoRecipe, parent: CreativeProject, library: MediaLibrary) async throws {
+        guard Set(recipe.assetIDs).isSubset(of: Set(parent.assetIDs)) else { throw MediaError.invalid("配方引用了不属于该创作项目的原件，请先关联所有片段与声音素材。") }
+        let assets = Dictionary(uniqueKeysWithValues: try await library.listAssets().map { ($0.id, $0) })
+        guard recipe.clips.allSatisfy({ assets[$0.assetID]?.kind == .video }),
+              recipe.audioClips.allSatisfy({ assets[$0.assetID]?.kind == .audio || assets[$0.assetID]?.kind == .video }) else {
+            throw MediaError.invalid("视频片段必须引用视频，声音轨必须引用音频或含声音的视频原件。")
         }
     }
     private struct AssetInspection: Encodable {let asset:MediaAsset;let filePath:String}
@@ -127,6 +186,7 @@ enum MediaCommands {
       agentshelf media assets --json
       agentshelf media asset 素材ID --json
       agentshelf media create --asset 素材ID --title 名称 [--file 配方.json] --json
+      agentshelf media create --asset 视频素材ID --project 创作项目ID --project-revision N [--file 配方.json] --json
       agentshelf media projects [--kind image|video] --json
       agentshelf media show 项目ID --json
       agentshelf media context 项目ID
@@ -137,5 +197,8 @@ enum MediaCommands {
       agentshelf media artifact 成品ID --json
 
     配方是 show 输出中的 recipe 对象。修改需要准确修订号；导出不覆盖已有文件。
+    media create 默认只创建独立媒体编辑文档，不会自动成为创作项目的剪辑时间线。
+    创作项目使用 agent create_video_project / attach_video_project 工具，或成对提供 --project 和 --project-revision。
+    关联仅支持视频；已有时间线不会被替换，配方全部原件须属于所选创作项目。
     """
 }

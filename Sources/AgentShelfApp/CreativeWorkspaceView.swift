@@ -22,6 +22,7 @@ final class CreativeWorkspaceModel: ObservableObject {
     @Published private(set) var selectedImageID: String?
     @Published private(set) var publicationChoices: [PublicationDraft] = []
     @Published var agentWorking = false
+    @Published private(set) var externalUpdatePending = false
     let library: MediaLibrary
     let store: CreativeProjectStore
     let image: ImageStudioModel
@@ -30,6 +31,15 @@ final class CreativeWorkspaceModel: ObservableObject {
     let subtitleTools: SubtitleToolsModel
     lazy var collaboration = AgentCollaborationModel(workspace: self)
     private var started = false
+    private var changeMonitor: StudioChangeMonitor?
+    private var monitoring = false
+    private var monitorGeneration = UUID()
+    private var externalRefreshTask: Task<Void, Never>?
+    private var externalRetryTask: Task<Void, Never>?
+    private var probeQueued = false
+    private var refreshFailed = false
+    private var lastRefreshError: String?
+    private enum ExternalProbeError:Error {case deferred}
     init(library: MediaLibrary, store: CreativeProjectStore = CreativeProjectStore(), image: ImageStudioModel,
          video: VideoStudioViewModel, publication: PublicationStudioModel) {
         self.library=library;self.store=store;self.image=image;self.video=video;self.publication=publication
@@ -42,6 +52,111 @@ final class CreativeWorkspaceModel: ObservableObject {
         guard !started else{return};started=true
         do {projects=try await store.list();assets=try await library.listAssets();if let first=projects.first{await select(first.id)}}
         catch{self.error=error.localizedDescription}
+    }
+    func startExternalMonitoring() async {
+        guard !monitoring else { requestExternalRefresh(); return }
+        monitoring=true;monitorGeneration=UUID()
+        let generation=monitorGeneration
+        do {
+            let projectDirectory=await store.directory,mediaDirectory=await library.directory,publicationDirectory=await publication.store.directory
+            guard monitoring,monitorGeneration==generation,!Task.isCancelled else{return}
+            let monitor=StudioChangeMonitor { [weak self] in Task { @MainActor in self?.requestExternalRefresh() } }
+            try monitor.start(directories:[projectDirectory,mediaDirectory.appendingPathComponent("assets"),
+                mediaDirectory.appendingPathComponent("projects"),mediaDirectory.appendingPathComponent("artifacts"),publicationDirectory])
+            changeMonitor=monitor
+            externalRetryTask=Task { [weak self] in
+                while !Task.isCancelled {
+                    do {try await Task.sleep(for:.seconds(1))}catch{return}
+                    guard let self else{return}
+                    if self.externalUpdatePending,!self.refreshFailed,self.canApplyExternalRefresh {self.requestExternalRefresh()}
+                }
+            }
+            requestExternalRefresh()
+        } catch {monitoring=false;self.error=error.localizedDescription}
+    }
+    func stopExternalMonitoring() {
+        monitoring=false;monitorGeneration=UUID();probeQueued=false
+        changeMonitor?.stop();changeMonitor=nil
+        externalRetryTask?.cancel();externalRetryTask=nil
+        externalRefreshTask?.cancel()
+    }
+    func requestExternalRefresh() {
+        guard monitoring else{return}
+        probeQueued=true;refreshFailed=false
+        guard externalRefreshTask == nil else{return}
+        let generation=monitorGeneration
+        externalRefreshTask=Task { [weak self] in await self?.probeExternalChanges(generation:generation) }
+    }
+    private var hasPendingExternalInput:Bool {
+        let unlinkedImage = selectedImageID.flatMap{current?.imageProjectIDs[$0]}.map{$0 != image.project?.id} ?? false
+        let unlinkedDraft = publication.draft.map{draft in current.map{!$0.allPublicationDraftIDs.contains(draft.id)} ?? false} ?? false
+        return image.hasUnsavedChanges || image.saving || image.exporting || unlinkedImage || unlinkedDraft ||
+        StudioRefreshProtection.videoBlocks(projectExists:video.project != nil,dirty:video.dirty,working:video.working,
+            recording:video.recording,uncommittedRecording:video.recordingNeedsSave,switching:video.switching) || subtitleTools.isBusy ||
+        publication.isDirty || publication.isSaving || publication.isBusy || agentWorking ||
+        (current != nil && title != current?.title)
+    }
+    private var canApplyExternalRefresh:Bool {!busy && !hasPendingExternalInput}
+    private func probeExternalChanges(generation:UUID) async {
+        probeQueued=false
+        defer {
+            externalRefreshTask=nil
+            if monitoring,probeQueued {requestExternalRefresh()}
+        }
+        let selectedID=current?.id
+        do {
+            let listed=try await store.list()
+            let available=try await library.listAssets()
+            try Task.checkCancellation()
+            let target:CreativeProject?
+            if let selectedID {
+                guard let selected=listed.first(where:{$0.id==selectedID}) else{throw MediaError.notFound}
+                target=selected
+            } else {target=listed.first}
+            var selectedImage:MediaProject?,selectedVideo:MediaProject?,drafts:[PublicationDraft]=[]
+            var selectedImageAssetID:String?
+            if let target {
+                let first=target.assetIDs.first{ id in available.contains{$0.id==id && $0.kind == .image} }
+                let imageAsset=selectedImageID.flatMap{target.assetIDs.contains($0) ? $0:nil} ?? first
+                selectedImageAssetID=imageAsset
+                if let imageAsset,let id=target.imageProjectIDs[imageAsset] {selectedImage=try await library.project(id:id)}
+                if let id=target.videoProjectID {selectedVideo=try await library.project(id:id)}
+                for id in target.allPublicationDraftIDs {drafts.append(try await publication.store.load(id:id))}
+            }
+            let allArtifacts=try await library.listArtifacts()
+            try Task.checkCancellation()
+            guard monitoring,monitorGeneration==generation,current?.id==selectedID else{return}
+            projects=listed;assets=available
+            guard let target else{externalUpdatePending=false;lastRefreshError=nil;return}
+            var owners=Set(target.assetIDs+Array(target.imageProjectIDs.values));if let id=target.videoProjectID{owners.insert(id)}
+            let scoped=allArtifacts.filter{owners.contains($0.projectID) || target.artifactIDs.contains($0.id)}
+            let preferredDraft=publication.draft.flatMap{draft in drafts.first{$0.id==draft.id}} ?? drafts.first
+            let hasUnlinkedImage=selectedImageAssetID != nil && selectedImage == nil
+            let hasUnlinkedVideo=target.videoProjectID==nil && target.assetIDs.contains{id in available.contains{$0.id==id && $0.kind == .video}}
+            let changed=target != current || hasUnlinkedImage || hasUnlinkedVideo ||
+                (selectedImage != nil && (selectedImage?.id != image.project?.id || selectedImage?.revision != image.project?.revision)) ||
+                (selectedVideo != nil && (selectedVideo?.id != video.project?.id || selectedVideo?.revision != video.project?.revision)) ||
+                (preferredDraft != nil && (preferredDraft?.id != publication.draft?.id || preferredDraft?.revision != publication.draft?.revision)) ||
+                drafts != publicationChoices || scoped != publication.artifacts
+            guard changed else{externalUpdatePending=false;lastRefreshError=nil;return}
+            externalUpdatePending=true
+            guard canApplyExternalRefresh else{return}
+            // Recheck after all reads and lock the actual editor controls before
+            // invoking any child selection method that can await native IO.
+            busy=true;stage="读取 Agent 更新…"
+            defer{busy=false;stage=""}
+            guard !hasPendingExternalInput,monitoring,monitorGeneration==generation else{return}
+            try Task.checkCancellation()
+            try await activate(target,forceReload:true,automatic:true)
+            guard monitoring,monitorGeneration==generation else{return}
+            externalUpdatePending=false;lastRefreshError=nil
+        } catch {
+            if Task.isCancelled || !monitoring || monitorGeneration != generation{return}
+            if error is ExternalProbeError {externalUpdatePending=true;return}
+            externalUpdatePending=true;refreshFailed=true
+            let message="自动读取 Agent 更新未完成："+error.localizedDescription
+            if lastRefreshError != message {lastRefreshError=message;self.error=message}
+        }
     }
     func flush() async throws {
         guard !video.working,!image.exporting else{throw MediaError.invalid("媒体正在处理，请等待完成，或先取消处理后再切换项目。") }
@@ -57,6 +172,8 @@ final class CreativeWorkspaceModel: ObservableObject {
         if var value=current,value.title != title {value.title=title;try await save(value)}
     }
     func prepareForTermination() async throws {
+        stopExternalMonitoring()
+        await externalRefreshTask?.value
         if agentWorking {await collaboration.prepareForTermination()}
         guard !agentWorking else{throw MediaError.invalid("Agent 协作操作尚未完成，请等待完成后再退出。")}
         await subtitleTools.prepareForTermination()
@@ -78,7 +195,8 @@ final class CreativeWorkspaceModel: ObservableObject {
         do {try await flush();let project=try await store.load(id:id);try await activate(project);projects=try await store.list()}
         catch{self.error=error.localizedDescription}
     }
-    private func activate(_ project:CreativeProject, forceReload:Bool = false) async throws {
+    private func activate(_ project:CreativeProject, forceReload:Bool = false, automatic:Bool = false) async throws {
+        if automatic {try Task.checkCancellation();guard !hasPendingExternalInput else{throw ExternalProbeError.deferred}}
         var value=project
         let available=try await library.listAssets()
         let byID=Dictionary(uniqueKeysWithValues:available.map{($0.id,$0)})
@@ -106,9 +224,15 @@ final class CreativeWorkspaceModel: ObservableObject {
         }
         let movies=sources.filter{$0.kind == .video}
         if value.videoProjectID == nil,!movies.isEmpty {
-            let recipe=VideoRecipe(clips:movies.map{VideoClip(assetID:$0.id)})
-            let document=try await library.createProject(title:value.title,kind:.video,assetIDs:recipe.assetIDs,recipe:recipe)
-            value.videoProjectID=document.id
+            // The shared service owns first-video linking and never rewrites an
+            // existing Agent-authored timeline or guesses a global document.
+            if value != project {value=try await store.save(value,expectedRevision:project.revision)}
+            let projectDirectory=await store.directory
+            let service=CreativeAgentService(library:library,projects:store,publications:publication.store,
+                directory:projectDirectory.deletingLastPathComponent().appendingPathComponent("Agent"))
+            let result=try await service.ensureVideoProject(projectID:value.id,expectedRevision:value.revision,title:value.title)
+            guard case .object(let object)=result,let saved=object["project"] else{throw MediaError.invalid("视频时间线关联结果不完整。")}
+            value=try saved.decode(CreativeProject.self)
         }
         if value.publicationDraftID == nil {
             if let existing=value.allPublicationDraftIDs.first {value.publicationDraftID=existing}
@@ -117,31 +241,48 @@ final class CreativeWorkspaceModel: ObservableObject {
         if let id=value.publicationDraftID,value.publicationDraftID != project.publicationDraftID,!value.publicationDraftIDs.contains(id) {
             value.publicationDraftIDs.append(id)
         }
-        if value != project {value=try await store.save(value,expectedRevision:project.revision)}
-        let previousImage=image.project?.id,previousVideo=current?.videoProjectID,previousPublication=current?.publicationDraftID
+        if value != project {
+            let persisted=try await store.load(id:value.id)
+            if persisted != value {value=try await store.save(value,expectedRevision:value.revision)}
+        }
+        if automatic {try Task.checkCancellation();guard !hasPendingExternalInput else{throw ExternalProbeError.deferred}}
+        let previousImage=image.project?.id,previousVideo=current?.videoProjectID,previousPublication=publication.draft?.id
+        let desiredPublication=automatic ? previousPublication.flatMap{value.allPublicationDraftIDs.contains($0) ? $0:nil} ?? value.publicationDraftID : value.publicationDraftID
         do {
             if let firstImage,let id=value.imageProjectIDs[firstImage.id] {
-                await image.select(id, force: forceReload)
+                let saved=try await library.project(id:id)
+                let needsReload = !automatic || image.project?.id != id || image.project?.revision != saved.revision
+                if automatic {try Task.checkCancellation()}
+                if needsReload {await image.select(id, force: forceReload)}
                 guard image.project?.id==id else{throw MediaError.invalid(image.error ?? "图片项目未能打开。")}
                 if forceReload {
                     let latest=try await library.project(id:id)
                     guard image.project?.revision == latest.revision else{throw MediaError.conflict}
                 }
             } else {try await image.clearSelection()}
-            if let id=value.videoProjectID {try await video.openProject(id:id)}
-            if let id=value.publicationDraftID {
-                try await publication.selectDraft(id:id, forceReload: forceReload)
+            if let id=value.videoProjectID {
+                let saved=try await library.project(id:id)
+                if automatic {try Task.checkCancellation()}
+                if !automatic || video.project?.id != id || video.project?.revision != saved.revision {try await video.openProject(id:id)}
+                else {await video.load()}
+            }
+            if let id=desiredPublication {
+                let saved=try await publication.store.load(id:id)
+                if automatic {try Task.checkCancellation()}
+                if !automatic || publication.draft?.id != id || publication.draft?.revision != saved.revision {try await publication.selectDraft(id:id, forceReload: forceReload)}
                 if forceReload {
                     let latest=try await publication.store.load(id:id)
                     guard publication.draft?.revision == latest.revision else{throw MediaError.conflict}
                 }
             }
         } catch {
+            if automatic,Task.isCancelled {throw error}
             if let previousImage {await image.select(previousImage)}else{try? await image.clearSelection()}
             if let previousVideo {try? await video.openProject(id:previousVideo)}
             if let previousPublication {try? await publication.selectDraft(id:previousPublication)}
             throw error
         }
+        if automatic {try Task.checkCancellation()}
         current=value;title=value.title;selectedImageID=firstImage?.id;assets=available
         try await scopePublication()
         try await refreshPublicationChoices()
@@ -286,6 +427,14 @@ struct CreativeWorkspaceView: View {
             header
             if model.busy {HStack{if let progress=model.progress{ProgressView(value:progress).frame(maxWidth:180)}else{ProgressView().controlSize(.small)};Text(model.stage).font(.caption);Spacer()}.padding(10)}
             AgentCollaborationStatusView(model:model.collaboration)
+            if model.externalUpdatePending {
+                HStack {
+                    Text("Agent 有更新，保存修改 / 结束处理后自动读取。").font(.caption).foregroundStyle(.black)
+                    Spacer()
+                    Button("读取更新") {Task{await model.collaboration.readUpdates()}}
+                        .disabled(model.busy || model.agentWorking || model.video.working || model.image.exporting)
+                }.padding(.horizontal,12).padding(.vertical,8)
+            }
             if let error=model.error{HStack{Image(systemName:"exclamationmark.triangle");Text(error).textSelection(.enabled);Spacer();Button("关闭"){model.error=nil}}.padding(10).background(.orange.opacity(0.12))}
             if model.current != nil {
                 Picker("工作页",selection:$model.page){ForEach(CreativeWorkspaceModel.Page.allCases){Text($0.rawValue).tag($0)}}
@@ -297,8 +446,10 @@ struct CreativeWorkspaceView: View {
             if model.current != nil { page.disabled(model.busy || model.agentWorking) }
             else {ContentUnavailableView("新建创作项目",systemImage:"square.stack.3d.up",description:Text("把图片、视频和文案放在同一个项目，逐个处理，再预览社交媒体效果。"))}
         }
-        .task{await model.start()}
-        .onChange(of:model.page){_,page in if page == .publication{Task{do{try await model.flush();await model.publication.refreshLibrary()}catch{model.error=error.localizedDescription}}}}
+        .task{await model.start();await model.startExternalMonitoring()}
+        .onDisappear{model.stopExternalMonitoring()}
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)){_ in model.requestExternalRefresh()}
+        .onChange(of:model.page){_,_ in model.requestExternalRefresh()}
     }
     private var header:some View {
         StudioAdaptiveToolbar {

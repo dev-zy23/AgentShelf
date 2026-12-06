@@ -179,7 +179,7 @@ final class CreativeAgentServiceTests:XCTestCase {
 
     func testToolSchemasMatchPublicEntryPointsAndCapabilityLimits()async throws {
         let f=try fixture(),tools=CreativeAgentService.tools()
-        XCTAssertEqual(Set(tools.map(\.name)).count,12)
+        XCTAssertEqual(Set(tools.map(\.name)).count,14)
         for tool in tools {XCTAssertEqual(try fields(tool.inputSchema)["additionalProperties"],.bool(false))}
         let result=try await f.service.invoke("get_capabilities",arguments:.object([:]))
         XCTAssertEqual(try fields(result)["publishes_to_social_platforms"],.bool(false))

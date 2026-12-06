@@ -1,6 +1,6 @@
 # Agent 接口与本机使用记录
 
-AgentShelf 0.2.2，2026-12-06。创作项目的 GUI、CLI 和 MCP 使用同一业务层及本机数据。原件复制入库，不覆盖来源文件；写入使用准确修订号。应用无需保持打开，但 Agent 与应用必须使用同一数据目录。
+AgentShelf 0.2.3，2026-12-06。创作项目的 GUI、CLI 和 MCP 使用同一业务层及本机数据。原件复制入库，不覆盖来源文件；写入使用准确修订号。应用无需保持打开，但 Agent 与应用必须使用同一数据目录。
 
 ## 接入
 
@@ -18,6 +18,8 @@ AgentShelf 0.2.2，2026-12-06。创作项目的 GUI、CLI 和 MCP 使用同一�
 ```
 
 目前提供本机 stdio MCP，支持协商 `2025-11-25` 与 `2025-03-26`。客户端完成 `initialize` / `notifications/initialized` 后调用 `tools/list`、`tools/call`；支持 `ping`、请求取消和起止阶段通知。stdout 仅包含 JSON-RPC。没有 HTTP 监听地址；云端 Agent 不能仅凭 Mac 文件路径读取文件，需由能在这台 Mac 执行命令的客户端接入，或显式传递导出的项目包。
+
+应用更新后，在 Agent 客户端重新连接 MCP，以加载新 helper 与最新工具清单；已运行的旧 stdio 进程不会因 app 替换而自动更新代码。
 
 CLI 的所有新接口都通过同一个入口调用，参数和返回值为 JSON：
 
@@ -42,9 +44,11 @@ JSON
 | `get_capabilities` | `{}` | 当前版本、全部工具、平台、容量限制、传输与统计启用状态 |
 | `list_projects` | 可选 `query` | 标题搜索、项目 ID、修订与关联引用 |
 | `create_project` | `title`，可选 `idempotency_key` | 新创作项目和初始文案草稿 |
-| `get_project` | `project_id` | 完整创作项目及准确修订 |
+| `get_project` | `project_id` | 完整创作项目、准确修订，以及已关联的 `video_project` 文档（没有时为 null） |
 | `list_assets` | 可选 `project_id` | 原件记录及真实本机路径；项目内保留素材顺序 |
-| `import_asset` | `path, project_id, expected_revision`，可选 `idempotency_key` | 复制、SHA256、真实媒体检查、去重、登记并挂到项目；返回新项目修订 |
+| `import_asset` | `path, project_id, expected_revision`，可选 `idempotency_key` | 复制、SHA256、真实媒体检查、去重、登记并挂到项目；首次视频导入还会准备并关联时间线，返回新项目修订 |
+| `create_video_project` | `project_id, expected_revision`，可选 `title, idempotency_key` | 为已导入视频准备初始时间线；已有合法时间线原样返回，`created` 标识是否新建 |
+| `attach_video_project` | `project_id, expected_revision, video_project_id, video_revision`，可选 `idempotency_key` | 关联已存在的视频剪辑文档，核对准确修订与素材范围；不替换已有关联的其他时间线 |
 | `list_drafts` | `project_id` | 项目全部平台草稿 |
 | `create_draft` | `project_id, expected_revision, platform, format`，可选 `title, body, idempotency_key` | 新草稿及更新后的项目；保留其他平台草稿 |
 | `get_draft` | `draft_id` | 当前文案、素材顺序、封面和草稿修订 |
@@ -89,6 +93,28 @@ JSON
 ```
 
 `add_artifact.role` 支持 `image, video, audio, cover, subtitle`。图片／视频／音频先真实解码，字幕单独校验 UTF-8 SRT 并存为附件。保存字幕附件不会自动把字幕烧录进视频；现有视频页可导入 SRT，`media` CLI 可读写完整时间线配方。
+
+## 视频原件与剪辑文档
+
+创作项目的 `assetIDs` 是原件；`videoProjectID` 是当前剪辑文档的关联，剪辑文档中的 recipe 保存片段、字幕、音轨和输出参数。视频进了原件库，不等同于一个独立剪辑文档已经关联。
+
+`import_asset` 在项目尚无视频时间线时，按项目视频原件的顺序准备默认 1080×1920、30fps 时间线，与素材引用一次保存到创作项目。已有时间线时只添加可选原件，保留既有截取、字幕与配乐，不自动把新视频拼到成片末尾。`add_artifact(role:video)` 是交回成品，不修改已有时间线。
+
+旧数据已导入视频但缺少关联时，可调用 `create_video_project`；已有剪辑文档则优先调用 `attach_video_project`，保留其原配方。创建和关联均支持幂等键及准确项目修订。`get_project.video_project` 便于 Agent 直接核对最终链接和配方。
+
+```json
+{
+  "project_id": "创作项目 ID",
+  "expected_revision": 5,
+  "video_project_id": "已由 media create 创建的剪辑文档 ID",
+  "video_revision": 1,
+  "idempotency_key": "attach-existing-video-01"
+}
+```
+
+独立 `media create --asset ID` 保留创建库内剪辑文档的用途，不隐式猜测所属创作项目。若需同时关联，指定 `--project 项目ID --project-revision N`；这两个参数必须成对提供。高级配方可继续使用 `media show/update` 核对后修改；不要绕过修订检查直接写 JSON 存储文件。
+
+应用在目录改变、回到前台或切换工作页时检查外部保存。安全时自动重新读取，保留当前项目、页签和素材选择；有未保存输入、录音、渲染或字幕处理时先提示存在更新，待保存和处理完成后再读取，也可使用“读取 Agent 更新”。
 
 ## 修订、重试与失败
 
