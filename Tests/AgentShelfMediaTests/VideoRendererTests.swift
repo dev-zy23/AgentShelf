@@ -209,6 +209,26 @@ final class VideoRendererTests: XCTestCase {
         XCTAssertEqual(coverImage.width, 160); XCTAssertGreaterThan(bright(try pixels(coverImage)), 80)
     }
 
+    func testSelectedFontChangesEncodedGlyphsAndOmittedFontKeepsLegacyAppearance() async throws {
+        let root = try directory(), source = try await movie(root, name: "font-background")
+        let renderer = VideoRenderer()
+        func rendered(_ fontName: String?, _ name: String) async throws -> [UInt8] {
+            let text = VideoTextOverlay(text: "iii WWW AgentShelf", start: 0, end: 0.8,
+                x: 0.05, y: 0.2, width: 0.9, fontSize: 32, backgroundHex: nil, fontName: fontName)
+            let recipe = VideoRecipe(clips: [VideoClip(assetID: "source", trimEnd: 1)], texts: [text],
+                width: 320, height: 240, frameRate: 20)
+            let output = try await renderer.export(recipe: recipe, assets: ["source": source],
+                to: root.appendingPathComponent(name + ".mp4"))
+            return try pixels(try await image(output, at: 0.3))
+        }
+        let legacy = try await rendered(nil, "legacy"), same = try await rendered("Helvetica", "explicit-default")
+        let changed = try await rendered("Courier-Bold", "selected-font")
+        let legacyDifference = zip(legacy, same).filter { abs(Int($0.0) - Int($0.1)) > 30 }.count
+        let selectedDifference = zip(legacy, changed).filter { abs(Int($0.0) - Int($0.1)) > 30 }.count
+        XCTAssertLessThan(legacyDifference, 50, "Missing font must preserve the previous Helvetica glyphs")
+        XCTAssertGreaterThan(selectedDifference, 800, "Selecting another font must change real encoded glyphs")
+    }
+
     func testPhoneOrientationAndCropUseTheDisplayedSourceRatherThanRawSensorCoordinates() async throws {
         let root = try directory()
         let source = try await movie(root, name: "phone", color: (255, 0, 0), splitBlue: true, portrait: true)

@@ -337,7 +337,7 @@ public actor VideoRenderer {
         parent.frame = frame; video.frame = frame; parent.addSublayer(video)
         for value in recipe.texts {
             guard value.start < duration else { throw VideoRenderError.invalidRecipe("文字显示时间必须位于时间线内。") }
-            let end = min(value.end, duration), font = CTFontCreateWithName("Helvetica" as CFString, value.fontSize, nil)
+            let end = min(value.end, duration), font = CTFontCreateWithName(value.resolvedFontName as CFString, value.fontSize, nil)
             var alignment: CTTextAlignment = value.alignment == .left ? .left : value.alignment == .right ? .right : .center
             let paragraph = withUnsafePointer(to: &alignment) { pointer in
                 let setting = CTParagraphStyleSetting(spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: pointer)

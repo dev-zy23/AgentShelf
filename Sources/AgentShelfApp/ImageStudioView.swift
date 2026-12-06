@@ -222,9 +222,7 @@ struct ImageStudioView: View {
             }
             if let layer = model.selectedText {
                 TextEditor(text: Binding(get: { model.selectedText?.text ?? "" }, set: { value in model.updateText { $0.text = value } })).frame(minWidth: 0, maxWidth: .infinity, minHeight: 90, maxHeight: 90).border(.quaternary)
-                Picker("字体", selection: Binding(get: { model.selectedText?.fontName ?? "PingFang SC" }, set: { value in model.updateText { $0.fontName = value } })) {
-                    ForEach(["PingFang SC", "Helvetica", "Georgia", "Menlo"], id: \.self) { Text($0).tag($0) }
-                }
+                MediaFontPicker(selection: Binding(get: { model.selectedText?.fontName ?? "PingFang SC" }, set: { value in model.updateText { $0.fontName = value } }))
                 Text("字号（画布宽度比例）")
                 Slider(value: Binding(get: { model.selectedText?.fontSize ?? 0.04 }, set: { value in model.updateText { $0.fontSize = value } }), in: 0.01...0.15)
                 Toggle("粗体", isOn: Binding(get: { model.selectedText?.bold ?? false }, set: { value in model.updateText { $0.bold = value } }))

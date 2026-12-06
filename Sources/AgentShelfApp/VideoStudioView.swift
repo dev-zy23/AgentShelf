@@ -616,6 +616,7 @@ struct VideoStudioView: View {
         GroupBox {
             VStack(spacing: 5) {
                 HStack { Text("独立文字层").font(.headline); Spacer(); Button("移除", role: .destructive, action: onRemove) }
+                MediaFontPicker(selection: Binding(get: { value.fontName ?? "" }, set: { value.fontName = $0.isEmpty ? nil : $0 }), allowsDefault: true)
                 TextEditor(text: $value.text).frame(minHeight: 55).border(Color.black.opacity(0.3))
                 VideoFieldGrid { VideoNumberField("开始（秒）", value: $value.start); VideoNumberField("结束", value: $value.end); VideoNumberField("字号（px）", value: $value.fontSize) }
                 VideoFieldGrid { VideoNumberField("X（0–1）", value: $value.x); VideoNumberField("Y", value: $value.y); VideoNumberField("宽", value: $value.width) }

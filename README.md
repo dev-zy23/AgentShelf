@@ -5,12 +5,12 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">编辑网页，整理媒体创作，把内容交给 Agent。</p>
-<p align="center"><strong>0.2.6 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.2.7 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center">简体中文 · <a href="README.en.md">English</a></p>
 
 AgentShelf 是一个原生 Mac 网页与媒体创作工具。连接 GitHub 仓库分支，或打开本地网站文件夹，在网页中修改文字并保存草稿；随后自行核对并写回来源，或让 Agent 接手提交和发布。创作项目把图片处理、视频制作与社交文案预览放在一起；菜单栏与问答记录也保留在同一个应用中。当前界面为简体中文。
 
-**0.2.6**：片段淡入淡出同时作用于画面和原声，静音片段也能渐入／渐黑；独立音乐、旁白保留各自的声音包络。包含同步播放线、更大的预览和紧凑参数区。
+**0.2.7**：标题与字幕支持选择本机字体，与图片文字共用字体选择器；字号、颜色与位置继续可调。包含同步播放线、更大预览，以及同时作用于片段画面和原声的淡入淡出。
 
 ## 功能
 
@@ -50,7 +50,7 @@ open outputs/AgentShelf.app
 | `AgentShelf.app` | 原生图形应用，含 `Contents/Helpers/agentshelf` |
 | `agentshelf` | 独立 CLI，供终端、脚本与 Agent 调用 |
 | `AgentShelf_AgentShelfWebsite.bundle` | 独立 CLI 的网页资源；移动 CLI 时应一并保留 |
-| `AgentShelf-0.2.6-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
+| `AgentShelf-0.2.7-macOS-<架构>.zip` | 使用 `--zip` 时生成的应用归档 |
 
 本地构建产物采用 ad-hoc 签名；脚本不执行 Developer ID 签名或 Apple 公证。
 

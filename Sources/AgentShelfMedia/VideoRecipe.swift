@@ -56,13 +56,17 @@ public struct VideoTextOverlay: Codable, Sendable, Equatable, Identifiable {
     public var colorHex: String
     public var backgroundHex: String?
     public var alignment: VideoTextAlignment
+    /// Nil preserves the original Helvetica rendering and stays absent in JSON.
+    public var fontName: String?
+    public var resolvedFontName: String { fontName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Helvetica" }
     public init(id: String = UUID().uuidString, text: String, start: Double = 0, end: Double = 5,
                 x: Double = 0.08, y: Double = 0.78, width: Double = 0.84, fontSize: Double = 48,
                 colorHex: String = "#FFFFFF", backgroundHex: String? = "#00000099",
-                alignment: VideoTextAlignment = .center) {
+                alignment: VideoTextAlignment = .center, fontName: String? = nil) {
         self.id = id; self.text = text; self.start = start; self.end = end
         self.x = x; self.y = y; self.width = width; self.fontSize = fontSize
         self.colorHex = colorHex; self.backgroundHex = backgroundHex; self.alignment = alignment
+        self.fontName = fontName
     }
 }
 
@@ -115,6 +119,12 @@ public struct VideoRecipe: Codable, Sendable, Equatable {
             else { throw VideoRenderError.invalidRecipe("音轨的起始位置、剪切范围或音量无效。") }
         }
         for text in texts {
+            if let fontName = text.fontName {
+                guard !fontName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, fontName.utf8.count <= 128,
+                      !fontName.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                    throw VideoRenderError.invalidRecipe("字体名称不能为空、超过 128 字节或包含控制字符。")
+                }
+            }
             guard !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.text.utf8.count <= 32_768,
                   finite(text.start, text.end, text.x, text.y, text.width, text.fontSize), text.start >= 0, text.end > text.start,
                   text.x >= 0, text.y >= 0, text.y < 1, text.width > 0, text.x + text.width <= 1.000_001,
