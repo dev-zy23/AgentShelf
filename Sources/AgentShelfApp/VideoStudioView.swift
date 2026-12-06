@@ -606,7 +606,7 @@ struct VideoStudioView: View {
                             .layoutPriority(1)
                             .studioLayoutRegion("video.preview")
                         VideoTimelineStrip(recipe: model.timelineRecipe, duration: model.timelineDuration,
-                            clipDurations: model.timelineClipDurations, playback: model.playback).frame(height: 76)
+                            clipDurations: model.timelineClipDurations, playback: model.playback, assets: model.assets)
                             .studioLayoutRegion("video.timeline")
                         HStack(spacing: 6) {
                             Picker("编辑区域", selection: $tab) {
@@ -670,9 +670,11 @@ struct VideoStudioView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Label(asset.displayName, systemImage: asset.kind == .video ? "video" : "waveform").lineLimit(2)
                             Text(String(format: "%.1f 秒", asset.duration ?? 0)).font(.caption)
+                            Text("已添加音轨：\(model.recipe.audioClips.filter { $0.assetID == asset.id }.count) 条")
+                                .font(.caption)
                             HStack {
                                 if asset.kind == .video { Button("加画面") { model.addVideo(asset) } }
-                                Menu("加音轨") {
+                                Menu("添加音轨…") {
                                     ForEach(VideoAudioRole.allCases, id: \.self) { role in Button(role.label) { model.addAudio(asset, role: role) } }
                                 }
                             }.disabled(model.working)
@@ -681,7 +683,7 @@ struct VideoStudioView: View {
                     }
                 }
             }
-            Text("原件留在私有库，编辑与导出使用独立配方。").font(.caption)
+            Text("选择“添加音轨”及类型后才会加入时间线；视频原声在画面片段中调整。").font(.caption)
         }.padding(12)
     }
     private var header: some View {
@@ -871,59 +873,6 @@ struct VideoStudioView: View {
     }
 }
 
-private extension VideoAudioRole {
+extension VideoAudioRole {
     var label: String { self == .narration ? "旁白" : self == .ambience ? "环境音" : "音乐" }
-}
-
-@MainActor struct VideoTimelineStrip: View {
-    let recipe: VideoRecipe
-    let duration: Double
-    let clipDurations: [Double]
-    let playback: VideoPlaybackObserver
-    var body: some View {
-        GeometryReader { geometry in
-            Canvas { context, size in
-                let total = duration.isFinite && duration > 0 ? duration : 1
-                let leading = 34.0, available = max(1, Double(size.width) - leading)
-                for (row, label) in ["画面", "音轨", "文字"].enumerated() {
-                    let y = Double(row) * 22
-                    context.draw(Text(label).font(.caption2).foregroundColor(.black), at: CGPoint(x: 15, y: y + 9))
-                    context.fill(Path(CGRect(x: leading, y: y, width: available, height: 18)), with: .color(.black.opacity(0.06)))
-                }
-                func block(_ start: Double, _ length: Double, _ row: Int, _ color: Color, _ label: String) {
-                    guard start.isFinite, length.isFinite, length > 0 else { return }
-                    let begin = max(0, min(total, start)), end = max(begin, min(total, start + length))
-                    guard end > begin else { return }
-                    let rect = CGRect(x: leading + begin / total * available, y: Double(row) * 22 + 1,
-                        width: max(1, (end - begin) / total * available - 1), height: 16)
-                    context.fill(Path(roundedRect: rect, cornerRadius: 3), with: .color(color.opacity(0.5)))
-                    if rect.width > 45 { context.draw(Text(label).font(.caption2).foregroundColor(.black), at: CGPoint(x: rect.midX, y: rect.midY)) }
-                }
-                var cursor = 0.0
-                for (index, length) in clipDurations.enumerated() {
-                    block(cursor, length, 0, .blue, "片段 \(index + 1)")
-                    if length.isFinite { cursor += length }
-                }
-                for audio in recipe.audioClips {
-                    block(audio.start, max(0, (audio.trimEnd ?? total) - audio.trimStart), 1,
-                        audio.role == .narration ? .orange : audio.role == .music ? .purple : .green, audio.role.label)
-                }
-                for text in recipe.texts { block(text.start, text.end - text.start, 2, .yellow, "文字") }
-            }
-            .overlay(alignment: .topLeading) {
-                VideoPlaybackLine(playback: playback, duration: duration, leading: 34, lineHeight: 62, lineWidth: 2)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onEnded { value in
-                guard duration.isFinite, duration > 0 else { return }
-                let fraction = Double(min(1, max(0, (value.location.x - 34) / max(1, geometry.size.width - 34))))
-                playback.seek(to: fraction * duration)
-            })
-            .overlay(alignment: .bottomTrailing) {
-                Text(String(format: "%.2f 秒", duration.isFinite ? duration : 0)).font(.caption2).foregroundStyle(.black)
-            }
-            .accessibilityLabel("视频多轨时间线")
-        }
-    }
 }

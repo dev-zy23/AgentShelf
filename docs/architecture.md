@@ -1,4 +1,4 @@
-# AgentShelf 0.2.8 架构
+# AgentShelf 0.2.9 架构
 
 2026-12-07。沿用首个公开版本的 Swift、SwiftUI、AppKit、WKWebView 和系统 SQLite，最低支持 macOS 14。主流程是打开 GitHub 分支或本地网站文件夹，呈现网页、直接编辑文字、保存本机草稿，再由用户或 Agent 写回来源并检查发布。0.1.2 采用目录、默认阅读、显式编辑和连续追加，并整理标准快捷键与手动网站加载；现有数据格式、Markdown 上下文导出与网站草稿保持兼容。
 
@@ -157,3 +157,5 @@ outputs/                     本机构建产物，不纳入版本库
 0.2.7 的视频文字使用可选 fontName，nil 继续省略编码字段并采用原 Helvetica 路径，旧配方 canonical JSON 和摘要不变。显式字体交给 CoreText 本机解析，不分发字体；GUI 图片／视频共用系统字体选择器，Agent 完整配方通过既有严格往返校验。
 
 0.2.8 的编辑预览改为只读、内存中的 AVComposition / AVVideoComposition / AVAudioMix；AVPlayer 不接收仅供离线导出的 CoreAnimationTool。`VideoCaptionRenderer` 共用 CoreText 字形、文字框和定时图层，原生 contentOverlayView 的 AVSynchronizedLayer 与播放器时钟同步；文字样式修改复用当前媒体资产，片段或混音变化短防抖准备新合成。预览任务独立于成品导出，代次校验丢弃过时结果；播放位置和状态按安装时的最新值恢复。暂时无效的输入保留最近有效预览并显示原因。准确离线成片及修订另行保留用于封面和登记，实时预览不产生素材库成品或新增项目修订。
+
+0.2.9 按独立音轨 UUID 分行显示，重复素材或相同角色不会合并；时间线限高滚动，时长固定在底部。显示使用当前预览配方与原件时长，继续共用原生播放时钟；素材库的已添加数量使用当前编辑配方。纯显示改动不迁移配方，也不自动添加声音或改变原声音量。
