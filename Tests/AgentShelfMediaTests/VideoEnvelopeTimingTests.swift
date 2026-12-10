@@ -80,6 +80,17 @@ final class VideoEnvelopeTimingTests:XCTestCase {
             "The old conversion produces end 251869/60000 followed by start 251868/60000")
         let safe=points(start:trickyStart,duration:trickyDuration,fadeIn:fadeIn,fadeOut:1)
         try assertNativeRamps(safe,start:trickyStart,duration:trickyDuration)
+
+        // The old first ramp started one tick before the exact initial opacity
+        // setting. AVFoundation rejects that overlap with an ObjC exception.
+        let exactStart=CMTime(value:59,timescale:60_000)
+        let oldFirst=try XCTUnwrap(VideoRenderer.envelope(start:exactStart.seconds,duration:duration.seconds,
+            volume:1,fadeIn:0.3,fadeOut:0.5,ducking:[],duckFactor:1).first)
+        let oldRampStart=CMTime(seconds:oldFirst.time,preferredTimescale:60_000)
+        XCTAssertEqual(oldRampStart,CMTime(value:58,timescale:60_000))
+        XCTAssertLessThan(oldRampStart,exactStart)
+        let exactCurve=points(start:exactStart,duration:duration,fadeIn:0.3,fadeOut:0.5)
+        try assertNativeRamps(exactCurve,start:exactStart,duration:duration)
     }
 
     func testOneTickAndSubTickFadesStayRepresentableAndTinyFadesAreDisabled()throws {
