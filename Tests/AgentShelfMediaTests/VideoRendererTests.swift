@@ -157,6 +157,76 @@ final class VideoRendererTests: XCTestCase {
         }
     }
 
+    func testTouchingDecimalFadesAtANonzeroOffsetPreviewAndExportRealFramesAndAudio() async throws {
+        let root = try directory(), source = try await movie(root, name: "decimal-fades", seconds: 1, color: (255, 255, 255))
+        let sound = try wave(root, name: "decimal-narration", seconds: 1, amplitude: 0.35)
+        let original = try Data(contentsOf: source), originalSound = try Data(contentsOf: sound)
+        let recipe = VideoRecipe(clips: [VideoClip(assetID: "white", trimEnd: 0.8),
+            VideoClip(assetID: "white", trimEnd: 0.8),
+            VideoClip(assetID: "white", trimEnd: 0.8, fadeIn: 0.3, fadeOut: 0.5)],
+            audioClips: [VideoAudioClip(assetID: "voice", role: .narration, start: 1.6,
+                trimEnd: 0.8, fadeIn: 0.3, fadeOut: 0.5)], width: 160, height: 120, frameRate: 20)
+        let renderer = VideoRenderer(), assets = ["white": source, "voice": sound]
+        let preview = try await renderer.preparePreview(recipe: recipe, assets: assets)
+        XCTAssertEqual(preview.duration, 2.4, accuracy: 0.000_001)
+        let generator = AVAssetImageGenerator(asset: preview.asset)
+        generator.videoComposition = preview.videoComposition
+        let frame = try await generator.image(at: CMTime(value: 19, timescale: 10)).image
+        XCTAssertEqual(frame.width, 160, "The in-memory preview must decode the formerly colliding fade interval")
+        let output = try await renderer.export(recipe: recipe, assets: assets, to: root.appendingPathComponent("decimal-fades.mp4"))
+        let peak = try await brightness(output, at: 1.9), entering = try await brightness(output, at: 1.65)
+        let leaving = try await brightness(output, at: 2.35)
+        XCTAssertGreaterThan(peak, 225)
+        XCTAssertLessThan(entering, peak * 0.3); XCTAssertLessThan(leaving, peak * 0.3)
+        let audiblePeak = try await rms(output, range: 1.87...1.93)
+        let audibleEntry = try await rms(output, range: 1.61...1.65)
+        XCTAssertGreaterThan(audiblePeak, 0.1); XCTAssertLessThan(audibleEntry, audiblePeak * 0.3)
+        let speech = try await renderer.exportSpeechAudio(recipe: recipe, assets: assets, to: root.appendingPathComponent("decimal-fades.wav"))
+        let speechFile = try AVAudioFile(forReading: speech)
+        XCTAssertEqual(speechFile.length, 38_400)
+        XCTAssertEqual(try Data(contentsOf: source), original)
+        XCTAssertEqual(try Data(contentsOf: sound), originalSound)
+    }
+
+    func testSubtickFadesPreserveFullBrightnessInPreviewAndExport() async throws {
+        let root = try directory(), source = try await movie(root, name: "tiny-fades", seconds: 1, color: (255, 255, 255))
+        let recipe = VideoRecipe(clips: [VideoClip(assetID: "white", trimEnd: 0.8),
+            VideoClip(assetID: "white", trimEnd: 0.8, fadeIn: Double.ulpOfOne, fadeOut: Double.ulpOfOne)],
+            width: 160, height: 120, frameRate: 20)
+        let renderer = VideoRenderer()
+        let preview = try await renderer.preparePreview(recipe: recipe, assets: ["white": source])
+        XCTAssertEqual(preview.videoComposition.instructions.count, 2)
+        let output = try await renderer.export(recipe: recipe, assets: ["white": source], to: root.appendingPathComponent("tiny-fades.mp4"))
+        for time in [0.8, 1.2, 1.55] {
+            let level = try await brightness(output, at: time)
+            XCTAssertGreaterThan(level, 225, "An unrepresentable fade must not dim the whole clip")
+        }
+    }
+
+    func testUnrepresentableTrimAndAcceleratedDurationReturnAnErrorInsteadOfEnteringAVFoundation() async throws {
+        let root = try directory(), source = try await movie(root, name: "short-trim")
+        let renderer = VideoRenderer()
+        for clip in [VideoClip(assetID: "source", trimEnd: 0.000_001),
+                     VideoClip(assetID: "source", trimEnd: 1.0 / 60_000, speed: 4)] {
+            let recipe = VideoRecipe(clips: [clip], width: 160, height: 120)
+            try recipe.validate()
+            do {
+                _ = try await renderer.preparePreview(recipe: recipe, assets: ["source": source])
+                XCTFail("A zero-tick clip cannot be a valid preview")
+            } catch VideoRenderError.invalidRecipe(let message) {
+                XCTAssertTrue(message.contains("过短"))
+            }
+            let destination = root.appendingPathComponent(UUID().uuidString + ".mp4")
+            do {
+                _ = try await renderer.export(recipe: recipe, assets: ["source": source], to: destination)
+                XCTFail("A zero-tick clip cannot be exported")
+            } catch VideoRenderError.invalidRecipe(let message) {
+                XCTAssertTrue(message.contains("过短"))
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        }
+    }
+
     func testTwoTrimmedClipsApplySpeedAndOrderAndPreserveOriginalBytes() async throws {
         let root = try directory()
         let red = try await movie(root, name: "red", color: (255, 0, 0))

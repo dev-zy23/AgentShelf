@@ -161,8 +161,8 @@ public actor VideoRenderer {
     }
     private struct AudioPart {
         let track: AVMutableCompositionTrack
-        let start: Double
-        let duration: Double
+        let start: CMTime
+        let duration: CMTime
         let volume: Double
         let fadeIn: Double
         let fadeOut: Double
@@ -225,7 +225,9 @@ public actor VideoRenderer {
             // separately can leave a one-tick gap after fractional speeds;
             // AVFoundation rejects the entire video composition for that gap.
             let scaledDuration = Self.time(range.duration.seconds / clip.speed)
-            let duration = scaledDuration.seconds
+            guard scaledDuration.isNumeric, scaledDuration > .zero else {
+                throw VideoRenderError.invalidRecipe("片段变速后的时长过短，请增加剪切范围或降低倍速。")
+            }
             let inserted = CMTimeRange(start: cursor, duration: range.duration)
             do { try videoTrack.insertTimeRange(range, of: track, at: inserted.start) }
             catch { throw VideoRenderError.unreadableMedia }
@@ -238,12 +240,12 @@ public actor VideoRenderer {
             // Fades are measured in the edited clip's timeline seconds, just
             // like its original audio. A fresh layer explicitly resets opacity
             // for every clip, including silent or muted sources.
-            let opacity = Self.envelope(start: cursor.seconds, duration: duration, volume: 1,
+            let opacity = Self.timedEnvelope(start: cursor, duration: scaledDuration, volume: 1,
                 fadeIn: clip.fadeIn, fadeOut: clip.fadeOut, ducking: [], duckFactor: 1)
             layer.setOpacity(Float(opacity.first?.volume ?? 1), at: cursor)
             for pair in zip(opacity, opacity.dropFirst()) {
                 layer.setOpacityRamp(fromStartOpacity: Float(pair.0.volume), toEndOpacity: Float(pair.1.volume),
-                    timeRange: CMTimeRange(start: Self.time(pair.0.time), duration: Self.time(pair.1.time - pair.0.time)))
+                    timeRange: CMTimeRange(start: pair.0.time, end: pair.1.time))
             }
             let instruction = AVMutableVideoCompositionInstruction()
             instruction.timeRange = CMTimeRange(start: cursor, duration: scaledDuration)
@@ -255,7 +257,7 @@ public actor VideoRenderer {
                     maximumDuration: scaledDuration, composition: composition, volume: clip.originalVolume,
                     fadeIn: clip.fadeIn, fadeOut: clip.fadeOut, music: false) {
                 audioParts.append(part)
-                if recipe.duckOriginalAudio { voices.append(part.start...(part.start + part.duration)) }
+                if recipe.duckOriginalAudio { voices.append(part.start.seconds...(part.start + part.duration).seconds) }
             }
             cursor = cursor + scaledDuration
             guard cursor.isNumeric, cursor.seconds <= 86_400 else { throw VideoRenderError.invalidRecipe("时间线超过可处理范围。") }
@@ -271,7 +273,7 @@ public actor VideoRenderer {
                 maximumDuration: cursor - start, composition: composition, volume: clip.volume,
                 fadeIn: clip.fadeIn, fadeOut: clip.fadeOut, music: clip.role == .music) {
                 audioParts.append(part)
-                if clip.role == .narration, clip.volume > 0 { voices.append(part.start...(part.start + part.duration)) }
+                if clip.role == .narration, clip.volume > 0 { voices.append(part.start.seconds...(part.start + part.duration).seconds) }
             }
         }
         videoComposition.instructions = instructions
@@ -280,15 +282,15 @@ public actor VideoRenderer {
         mix.inputParameters = audioParts.map { part in
             let parameters = AVMutableAudioMixInputParameters(track: part.track)
             parameters.audioTimePitchAlgorithm = .spectral
-            let points = Self.envelope(start: part.start, duration: part.duration, volume: part.volume,
+            let points = Self.timedEnvelope(start: part.start, duration: part.duration, volume: part.volume,
                 fadeIn: part.fadeIn, fadeOut: part.fadeOut,
                 ducking: recipe.duckMusic && part.music ? voices : [], duckFactor: recipe.duckedMusicVolume)
             parameters.setVolume(0, at: .zero)
             for pair in zip(points, points.dropFirst()) {
                 parameters.setVolumeRamp(fromStartVolume: Float(pair.0.volume), toEndVolume: Float(pair.1.volume),
-                    timeRange: CMTimeRange(start: Self.time(pair.0.time), duration: Self.time(pair.1.time - pair.0.time)))
+                    timeRange: CMTimeRange(start: pair.0.time, end: pair.1.time))
             }
-            parameters.setVolume(0, at: Self.time(part.start + part.duration))
+            parameters.setVolume(0, at: part.start + part.duration)
             return parameters
         }
         let timeRange = CMTimeRange(start: .zero, duration: cursor)
@@ -314,20 +316,27 @@ public actor VideoRenderer {
         let offset = Self.time((intersection.start - requested.start).seconds / speed)
         let duration = CMTimeMinimum(Self.time(intersection.duration.seconds / speed), maximumDuration - offset)
         guard duration > .zero else { return nil }
-        guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw VideoRenderError.exportFailed }
         let range = CMTimeRange(start: intersection.start, duration: CMTimeMinimum(intersection.duration, Self.time(duration.seconds * speed)))
+        guard range.duration.isNumeric, range.duration > .zero else { return nil }
+        guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw VideoRenderError.exportFailed }
         let position = start + offset
         do { try track.insertTimeRange(range, of: source, at: position) }
         catch { throw VideoRenderError.unreadableMedia }
         track.scaleTimeRange(CMTimeRange(start: position, duration: range.duration), toDuration: duration)
-        return AudioPart(track: track, start: position.seconds, duration: duration.seconds, volume: volume,
+        return AudioPart(track: track, start: position, duration: duration, volume: volume,
             fadeIn: fadeIn, fadeOut: fadeOut, music: music)
     }
 
     static func trim(start: Double, end: Double?, duration: Double) throws -> CMTimeRange {
         let end = end ?? duration
-        guard start >= 0, end > start, end <= duration + 0.02 else { throw VideoRenderError.unreadableMedia }
-        return CMTimeRange(start: time(start), duration: time(min(end, duration) - start))
+        guard start.isFinite, end.isFinite, duration.isFinite, start >= 0, end > start, end <= duration + 0.02 else {
+            throw VideoRenderError.unreadableMedia
+        }
+        let range = CMTimeRange(start: time(start), duration: time(min(end, duration) - start))
+        guard range.start.isNumeric, range.duration.isNumeric, range.duration > .zero else {
+            throw VideoRenderError.invalidRecipe("片段剪切后的时长过短，请增加剪切范围。")
+        }
+        return range
     }
 
     struct Geometry { let transform: CGAffineTransform; let crop: CGRect }
@@ -346,6 +355,37 @@ public actor VideoRenderer {
             .concatenating(CGAffineTransform(scaleX: scale, y: scale))
             .concatenating(CGAffineTransform(translationX: (output.width - rotated.width * scale) / 2, y: (output.height - rotated.height * scale) / 2))
         return Geometry(transform: transform, crop: rawCrop)
+    }
+
+    struct TimedEnvelopePoint { let time: CMTime; let volume: Double }
+
+    /// AVFoundation raises an Objective-C exception for overlapping opacity
+    /// ramps. Quantize endpoints once and derive durations from those exact
+    /// endpoints: separately rounding a Double start and duration can overlap
+    /// the next ramp by a tick, even for ordinary decimal fade values.
+    static func timedEnvelope(start: CMTime, duration: CMTime, volume: Double, fadeIn: Double, fadeOut: Double,
+                              ducking: [ClosedRange<Double>], duckFactor: Double) -> [TimedEnvelopePoint] {
+        guard start.isNumeric, duration.isNumeric, duration > .zero else { return [] }
+        let end = start + duration
+        // A sub-tick fade has no representable interval. Treat it as zero
+        // before evaluating gains, so collapsed boundaries cannot dim a clip.
+        let points = envelope(start: start.seconds, duration: duration.seconds, volume: volume,
+            fadeIn: time(min(fadeIn, duration.seconds)).seconds,
+            fadeOut: time(min(fadeOut, duration.seconds)).seconds, ducking: ducking, duckFactor: duckFactor)
+        var result: [TimedEnvelopePoint] = []
+        for (index, point) in points.enumerated() {
+            let timestamp: CMTime
+            if index == 0 { timestamp = start }
+            else if index == points.count - 1 { timestamp = end }
+            else { timestamp = CMTimeMinimum(end, CMTimeMaximum(start, time(point.time))) }
+            let quantized = TimedEnvelopePoint(time: timestamp, volume: point.volume)
+            if let last = result.last, timestamp == last.time {
+                result[result.count - 1] = quantized
+            } else if result.last.map({ timestamp > $0.time }) ?? true {
+                result.append(quantized)
+            }
+        }
+        return result
     }
 
     struct EnvelopePoint { let time: Double; let volume: Double }
