@@ -3,6 +3,21 @@ import Foundation
 public enum VideoContentMode: String, Codable, Sendable, CaseIterable { case fit, fill }
 public enum VideoAudioRole: String, Codable, Sendable, CaseIterable { case narration, ambience, music }
 public enum VideoTextAlignment: String, Codable, Sendable, CaseIterable { case left, center, right }
+public enum VideoClipSourceKind: String, Codable, Sendable, CaseIterable { case image, video }
+public enum VideoClipMotion: String, Codable, Sendable, CaseIterable { case zoomIn, zoomOut, panLeft, panRight, pop }
+public enum VideoTextTransition: String, Codable, Sendable, CaseIterable { case none, pop }
+
+public struct VideoTextAnimation: Codable, Sendable, Equatable {
+    public var enter: VideoTextTransition
+    public var exit: VideoTextTransition
+    public var enterDuration: Double
+    public var exitDuration: Double
+    public init(enter: VideoTextTransition = .none, exit: VideoTextTransition = .none,
+                enterDuration: Double = 0.3, exitDuration: Double = 0.3) {
+        self.enter = enter; self.exit = exit
+        self.enterDuration = enterDuration; self.exitDuration = exitDuration
+    }
+}
 
 public struct VideoClip: Codable, Sendable, Equatable, Identifiable {
     public var id: String
@@ -17,12 +32,18 @@ public struct VideoClip: Codable, Sendable, Equatable, Identifiable {
     public var originalVolume: Double
     public var fadeIn: Double
     public var fadeOut: Double
+    /// Missing fields preserve the original video-only recipe encoding.
+    public var sourceKind: VideoClipSourceKind?
+    public var motion: VideoClipMotion?
+    public var resolvedSourceKind: VideoClipSourceKind { sourceKind ?? .video }
     public init(id: String = UUID().uuidString, assetID: String, trimStart: Double = 0, trimEnd: Double? = nil,
                 speed: Double = 1, rotation: Int = 0, crop: MediaRect = .init(x: 0, y: 0, width: 1, height: 1),
-                contentMode: VideoContentMode = .fit, originalVolume: Double = 1, fadeIn: Double = 0, fadeOut: Double = 0) {
+                contentMode: VideoContentMode = .fit, originalVolume: Double = 1, fadeIn: Double = 0, fadeOut: Double = 0,
+                sourceKind: VideoClipSourceKind? = nil, motion: VideoClipMotion? = nil) {
         self.id = id; self.assetID = assetID; self.trimStart = trimStart; self.trimEnd = trimEnd
         self.speed = speed; self.rotation = rotation; self.crop = crop; self.contentMode = contentMode
         self.originalVolume = originalVolume; self.fadeIn = fadeIn; self.fadeOut = fadeOut
+        self.sourceKind = sourceKind; self.motion = motion
     }
 }
 
@@ -58,15 +79,16 @@ public struct VideoTextOverlay: Codable, Sendable, Equatable, Identifiable {
     public var alignment: VideoTextAlignment
     /// Nil preserves the original Helvetica rendering and stays absent in JSON.
     public var fontName: String?
+    public var animation: VideoTextAnimation?
     public var resolvedFontName: String { fontName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Helvetica" }
     public init(id: String = UUID().uuidString, text: String, start: Double = 0, end: Double = 5,
                 x: Double = 0.08, y: Double = 0.78, width: Double = 0.84, fontSize: Double = 48,
                 colorHex: String = "#FFFFFF", backgroundHex: String? = "#00000099",
-                alignment: VideoTextAlignment = .center, fontName: String? = nil) {
+                alignment: VideoTextAlignment = .center, fontName: String? = nil, animation: VideoTextAnimation? = nil) {
         self.id = id; self.text = text; self.start = start; self.end = end
         self.x = x; self.y = y; self.width = width; self.fontSize = fontSize
         self.colorHex = colorHex; self.backgroundHex = backgroundHex; self.alignment = alignment
-        self.fontName = fontName
+        self.fontName = fontName; self.animation = animation
     }
 }
 
@@ -112,6 +134,11 @@ public struct VideoRecipe: Codable, Sendable, Equatable {
                   c.width > 0, c.height > 0, c.x + c.width <= 1.000_001, c.y + c.height <= 1.000_001,
                   gain(clip.originalVolume, clip.fadeIn, clip.fadeOut)
             else { throw VideoRenderError.invalidRecipe("片段的裁切、速度、时间或音量无效。") }
+            if clip.resolvedSourceKind == .image {
+                guard let end = clip.trimEnd, end - clip.trimStart <= 86_400 else {
+                    throw VideoRenderError.invalidRecipe("图片片段需要明确的结束时间，显示时长不能超过 24 小时。")
+                }
+            }
         }
         for audio in audioClips {
             guard !audio.assetID.isEmpty, finite(audio.start), audio.start >= 0, trim(audio.trimStart, audio.trimEnd),
@@ -119,6 +146,14 @@ public struct VideoRecipe: Codable, Sendable, Equatable {
             else { throw VideoRenderError.invalidRecipe("音轨的起始位置、剪切范围或音量无效。") }
         }
         for text in texts {
+            if let animation = text.animation {
+                for (transition, duration) in [(animation.enter, animation.enterDuration), (animation.exit, animation.exitDuration)]
+                    where transition != .none {
+                    guard duration.isFinite, duration > 0, duration <= 10 else {
+                        throw VideoRenderError.invalidRecipe("文字动画时长需大于 0 且不超过 10 秒。")
+                    }
+                }
+            }
             if let fontName = text.fontName {
                 guard !fontName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, fontName.utf8.count <= 128,
                       !fontName.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {

@@ -24,6 +24,7 @@ public actor VideoRenderer {
         guard !FileManager.default.fileExists(atPath: destination.path) else { throw VideoRenderError.outputExists }
         progress(0)
         let plan = try await build(recipe: recipe, assets: assets)
+        defer { withExtendedLifetime(plan.resourceLease) {} }
         try Task.checkCancellation()
         let directory = destination.deletingLastPathComponent()
         do { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
@@ -69,9 +70,14 @@ public actor VideoRenderer {
         let plan = try await build(recipe: recipe, assets: assets, includesText: false)
         try Task.checkCancellation()
         let captions = try VideoCaptionRenderer.layout(recipe: recipe, duration: plan.duration)
-        return VideoPreviewComposition(asset: plan.composition.copy() as! AVComposition,
+        let asset = plan.composition.copy() as! AVComposition
+        // AVPlayerItem may retain only the public immutable asset, after its
+        // preview value has gone away. The asset must retain backing files too.
+        plan.resourceLease?.attach(to: asset)
+        return VideoPreviewComposition(asset: asset,
             videoComposition: plan.video.copy() as! AVVideoComposition,
-            audioMix: plan.audio.copy() as! AVAudioMix, duration: plan.duration, recipe: recipe, captions: captions)
+            audioMix: plan.audio.copy() as! AVAudioMix, duration: plan.duration, recipe: recipe, captions: captions,
+            resourceLease: plan.resourceLease)
     }
 
     /// Speech recognition receives the edited timeline, never background music
@@ -85,6 +91,7 @@ public actor VideoRenderer {
         guard destination.isFileURL else { throw VideoRenderError.disk }
         guard !FileManager.default.fileExists(atPath: destination.path) else { throw VideoRenderError.outputExists }
         let plan = try await build(recipe: speech, assets: assets)
+        defer { withExtendedLifetime(plan.resourceLease) {} }
         let directory = destination.deletingLastPathComponent()
         do { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
         catch { throw VideoRenderError.disk }
@@ -157,6 +164,7 @@ public actor VideoRenderer {
         let video: AVMutableVideoComposition
         let audio: AVMutableAudioMix
         let timeRange: CMTimeRange
+        let resourceLease: VideoTemporaryResourceLease?
         var duration: Double { timeRange.duration.seconds }
     }
     private struct AudioPart {
@@ -202,10 +210,18 @@ public actor VideoRenderer {
     }
 
     private func build(recipe: VideoRecipe, assets: [String: URL], includesText: Bool = true) async throws -> Plan {
+        let imageIDs = Set(recipe.clips.filter { $0.resolvedSourceKind == .image }.map(\.assetID))
+        guard !recipe.clips.contains(where: { imageIDs.contains($0.assetID) && $0.resolvedSourceKind != .image }) else {
+            throw VideoRenderError.invalidRecipe("同一素材不能同时作为图片和视频片段使用。")
+        }
+        let lease: VideoTemporaryResourceLease? = imageIDs.isEmpty ? nil : try VideoTemporaryResourceLease()
         var sources: [String: Loaded] = [:]
         for id in recipe.assetIDs {
             guard let url = assets[id] else { throw VideoRenderError.missingAsset(id) }
-            sources[id] = try await load(url)
+            if imageIDs.contains(id), let lease {
+                let still = try await VideoStillSource.make(source: url, lease: lease, timeout: readTimeout)
+                sources[id] = try await load(still)
+            } else { sources[id] = try await load(url) }
         }
         let composition = AVMutableComposition()
         guard let videoTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw VideoRenderError.exportFailed }
@@ -219,12 +235,21 @@ public actor VideoRenderer {
             try Task.checkCancellation()
             let source = sources[clip.assetID]!
             guard let track = source.video else { throw VideoRenderError.missingVideo }
-            let range = try Self.trim(start: clip.trimStart, end: clip.trimEnd, duration: source.duration)
+            let range: CMTimeRange
+            let editedSourceDuration: CMTime
+            if clip.resolvedSourceKind == .image {
+                guard let end = clip.trimEnd else { throw VideoRenderError.invalidRecipe("图片片段需要设置结束时间。") }
+                editedSourceDuration = Self.time(end - clip.trimStart)
+                range = CMTimeRange(start: .zero, duration: Self.time(source.duration))
+            } else {
+                range = try Self.trim(start: clip.trimStart, end: clip.trimEnd, duration: source.duration)
+                editedSourceDuration = range.duration
+            }
             // Quantize each edited duration once, then accumulate the exact
             // same CMTime for segments and instructions. Accumulating Doubles
             // separately can leave a one-tick gap after fractional speeds;
             // AVFoundation rejects the entire video composition for that gap.
-            let scaledDuration = Self.time(range.duration.seconds / clip.speed)
+            let scaledDuration = Self.time(editedSourceDuration.seconds / clip.speed)
             guard scaledDuration.isNumeric, scaledDuration > .zero else {
                 throw VideoRenderError.invalidRecipe("片段变速后的时长过短，请增加剪切范围或降低倍速。")
             }
@@ -236,7 +261,8 @@ public actor VideoRenderer {
             let geometry = try Self.geometry(size: size, preferred: preferred, clip: clip, output: videoComposition.renderSize)
             let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
             layer.setCropRectangle(geometry.crop, at: cursor)
-            layer.setTransform(geometry.transform, at: cursor)
+            Self.applyMotion(clip.motion, geometry: geometry, layer: layer, start: cursor,
+                duration: scaledDuration, output: videoComposition.renderSize)
             // Fades are measured in the edited clip's timeline seconds, just
             // like its original audio. A fresh layer explicitly resets opacity
             // for every clip, including silent or muted sources.
@@ -305,7 +331,7 @@ public actor VideoRenderer {
         }
         try Task.checkCancellation()
         guard valid else { throw VideoRenderError.invalidRecipe("视频时间线合成无效，无法准备画面。") }
-        return Plan(composition: composition, video: videoComposition, audio: mix, timeRange: timeRange)
+        return Plan(composition: composition, video: videoComposition, audio: mix, timeRange: timeRange, resourceLease: lease)
     }
 
     private func insertAudio(source: AVAssetTrack, available: CMTimeRange, requested: CMTimeRange, at start: CMTime, speed: Double,
@@ -355,6 +381,39 @@ public actor VideoRenderer {
             .concatenating(CGAffineTransform(scaleX: scale, y: scale))
             .concatenating(CGAffineTransform(translationX: (output.width - rotated.width * scale) / 2, y: (output.height - rotated.height * scale) / 2))
         return Geometry(transform: transform, crop: rawCrop)
+    }
+
+    /// Motion operates after the existing orientation/crop/fit/rotation map, in
+    /// canvas coordinates. It is identical for a movie frame and a still frame.
+    private static func applyMotion(_ motion: VideoClipMotion?, geometry: Geometry,
+                                    layer: AVMutableVideoCompositionLayerInstruction,
+                                    start: CMTime, duration: CMTime, output: CGSize) {
+        guard let motion, duration.value >= 4 else { layer.setTransform(geometry.transform, at: start); return }
+        func transform(_ scale: CGFloat, _ x: CGFloat = 0) -> CGAffineTransform {
+            geometry.transform.concatenating(CGAffineTransform(translationX: -output.width / 2, y: -output.height / 2))
+                .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+                .concatenating(CGAffineTransform(translationX: output.width / 2 + x, y: output.height / 2))
+        }
+        let values: [(Double, CGAffineTransform)]
+        switch motion {
+        case .zoomIn: values = [(0, transform(1)), (1, transform(1.12))]
+        case .zoomOut: values = [(0, transform(1.12)), (1, transform(1))]
+        case .panLeft: values = [(0, transform(1.12, output.width * 0.06)), (1, transform(1.12, -output.width * 0.06))]
+        case .panRight: values = [(0, transform(1.12, -output.width * 0.06)), (1, transform(1.12, output.width * 0.06))]
+        case .pop: values = [(0, transform(0.85)), (0.18, transform(1.06)), (0.32, transform(1)), (1, transform(1))]
+        }
+        var points: [(CMTime, CGAffineTransform)] = []
+        for (fraction, value) in values {
+            let offset = fraction == 1 ? duration : CMTime(value: Int64((Double(duration.value) * fraction).rounded(.towardZero)), timescale: duration.timescale)
+            let timestamp = start + offset
+            if points.last?.0 == timestamp { points[points.count - 1] = (timestamp, value) }
+            else { points.append((timestamp, value)) }
+        }
+        layer.setTransform(points[0].1, at: start)
+        for pair in zip(points, points.dropFirst()) where pair.1.0 > pair.0.0 {
+            layer.setTransformRamp(fromStart: pair.0.1, toEnd: pair.1.1,
+                timeRange: CMTimeRange(start: pair.0.0, end: pair.1.0))
+        }
     }
 
     struct TimedEnvelopePoint { let time: CMTime; let volume: Double }

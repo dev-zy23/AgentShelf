@@ -1,6 +1,6 @@
 # Agent 接口与本机使用记录
 
-AgentShelf 0.2.11，2026-12-11。创作项目的 GUI、CLI 和 MCP 使用同一业务层及本机数据。原件复制入库，不覆盖来源文件；写入使用准确修订号。应用无需保持打开，但 Agent 与应用必须使用同一数据目录。
+AgentShelf 0.2.12，2026-12-11。创作项目的 GUI、CLI 和 MCP 使用同一业务层及本机数据。原件复制入库，不覆盖来源文件；写入使用准确修订号。应用无需保持打开，但 Agent 与应用必须使用同一数据目录。
 
 ## 接入
 
@@ -192,3 +192,15 @@ agentshelf agent usage --reset
 视频 `clips[].fadeIn` / `fadeOut` 使用剪切、变速后的时间线秒，同时控制该片段画面和原声；`audioClips[]` 的同名字段只控制对应独立音轨的音量。独立文字层仍按自己的开始和结束时间显示。图形界面会自动更新编辑预览；需要文件时再渲染新成品，已有 MP4 不被改写。
 
 视频文字 `texts[].fontName` 为可选的本机字体名称；省略时保持旧版默认字体和既有配方摘要。读取完整配方后，可设置字体家族名或 PostScript 名，再更新并重新渲染。应用不附带字体文件；其他 Mac 缺少同名字体时由系统替代。图片和视频界面共用本机字体选择器。
+
+视频文字可设置可选 `texts[].animation`，例如：
+
+```json
+{"enter":"pop","exit":"pop","enterDuration":0.3,"exitDuration":0.3}
+```
+
+`enter/exit` 为 `none` 或 `pop`，分别在文字开始后、结束前播放缩放弹入／弹出；选用动画的时长须大于 0 且不超过 10 秒。两段之和超过文字显示区间时按比例压缩，文字开始前和结束后仍不可见。省略 `animation` 保持原来定时显示；预览暂停、跳转和倒回也使用播放器的同一时间。
+
+图片可进入 `clips`：显式设置 `sourceKind:"image"`，并用 `trimEnd` 指定虚拟源终点，例如 `trimStart:0, trimEnd:3, speed:1` 表示三秒。视频省略 `sourceKind` 或指定 `video`。`motion` 可选 `zoomIn/zoomOut/panLeft/panRight/pop`，同样适用于视频；省略即无动效。图片原件不产生声音，可另配 `audioClips`。独立字幕可叠在动态图片之上；写在图片像素里的文字随整张图片运动。
+
+导入图片本身不自动创建视频。主动调用 `create_video_project` 时，按项目素材顺序建立图片和视频片段，图片默认三秒；已有时间线原样返回。通过 `update_video_project` 修改上述完整配方，再用 `render_video` 生成新的 MP4。`get_video_project`、项目包导出／导入和原件摘要继续使用原合同；新增字段不能通过旧版本 App 继续编辑。`export_video_cover` 输出的是选中时刻的一张 PNG，动画效果在 MP4 中呈现，不把静态图片文件冒充动态平台封面。

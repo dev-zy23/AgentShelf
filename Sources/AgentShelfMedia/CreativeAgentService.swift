@@ -44,7 +44,7 @@ public actor CreativeAgentService {
             tool("get_project","读取创作项目、准确修订号和已关联的视频配方；视频素材与时间线是不同对象。",["project_id":string],["project_id"]),
             tool("list_assets","列出全部或指定项目的原件及真实本机路径。",["project_id":string]),
             tool("import_asset","复制并登记原件，再按项目修订关联；首个视频自动建立时间线，已有剪辑不自动追加或修改。",["path":string,"project_id":string,"expected_revision":revision,"idempotency_key":string],["path","project_id","expected_revision"]),
-            tool("create_video_project","为已有视频原件建立初始时间线；已有合法时间线原样返回，不覆盖剪辑。",["project_id":string,"expected_revision":revision,"title":string,"idempotency_key":string],["project_id","expected_revision"]),
+            tool("create_video_project","主动按项目素材顺序为图片或视频建立初始时间线，图片默认展示 3 秒；已有合法时间线原样返回，不覆盖剪辑。",["project_id":string,"expected_revision":revision,"title":string,"idempotency_key":string],["project_id","expected_revision"]),
             tool("attach_video_project","把准确修订的视频配方关联到创作项目；素材必须属于项目，不替换已关联的其他时间线。",["project_id":string,"expected_revision":revision,"video_project_id":string,"video_revision":revision,"idempotency_key":string],["project_id","expected_revision","video_project_id","video_revision"]),
             tool("list_drafts","列出项目的全部内容草稿。",["project_id":string],["project_id"]),
             tool("create_draft","创建并关联新的内容草稿，保留已有草稿。",["project_id":string,"expected_revision":revision,"platform":platform,"format":format,"title":string,"body":string,"idempotency_key":string],["project_id","expected_revision","platform","format"]),
@@ -162,7 +162,7 @@ public actor CreativeAgentService {
                 let video:MediaProject
                 if let id=project.videoProjectID {video=try await validatedVideoProject(id:id,project:project)}
                 else {
-                    video=try await makeDefaultVideoProject(project:project,title:nil)
+                    video=try await makeDefaultVideoProject(project:project,title:nil,includeImages:false)
                     project.videoProjectID=video.id
                 }
                 preparedVideo=video
@@ -179,7 +179,7 @@ public actor CreativeAgentService {
 
     /// Repair historical material-only projects using the same operation as the
     /// Agent tool. A linked timeline is validated and returned without a write.
-    public func ensureVideoProject(projectID:String,expectedRevision:Int,title:String?=nil)async throws->MediaJSON {
+    public func ensureVideoProject(projectID:String,expectedRevision:Int,title:String?=nil,includeImages:Bool=true)async throws->MediaJSON {
         try Task.checkCancellation()
         var project=try await projects.load(id:projectID)
         guard expectedRevision>0,project.revision==expectedRevision else{throw MediaError.conflict}
@@ -189,7 +189,7 @@ public actor CreativeAgentService {
             return try videoResult(project:project,video:video,created:false,attached:true)
         }
         let baseline=project
-        let video=try await makeDefaultVideoProject(project:project,title:title)
+        let video=try await makeDefaultVideoProject(project:project,title:title,includeImages:includeImages)
         do {
             project.videoProjectID=video.id
             try await beforeAttachment?()
@@ -231,23 +231,26 @@ public actor CreativeAgentService {
     private func videoResult(project:CreativeProject,video:MediaProject,created:Bool,attached:Bool)throws->MediaJSON {
         .object(["project":try MediaJSON(project),"video_project":try MediaJSON(video),"created":.bool(created),"attached":.bool(attached)])
     }
-    private func makeDefaultVideoProject(project:CreativeProject,title:String?)async throws->MediaProject {
+    private func makeDefaultVideoProject(project:CreativeProject,title:String?,includeImages:Bool)async throws->MediaProject {
         let name=title ?? project.title
         guard !name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,name.utf8.count<=1024,!name.contains("\0") else{throw AgentServiceError.invalidArguments("视频项目名称不能为空或超过 1024 字节。")}
         let all=try await library.listAssets(),byID=Dictionary(uniqueKeysWithValues:all.map{($0.id,$0)})
-        var videos:[MediaAsset]=[]
+        var clips:[VideoClip]=[]
         for id in project.assetIDs {
             guard let asset=byID[id] else{throw MediaError.notFound}
             if asset.kind == .video {
                 _ = try await library.assetURL(id:id)
                 guard let duration=asset.duration,duration.isFinite,duration>0 else{throw VideoRenderError.unreadableMedia}
-                videos.append(asset)
+                clips.append(VideoClip(assetID:asset.id,trimEnd:duration))
+            } else if includeImages,asset.kind == .image {
+                _ = try await library.assetURL(id:id)
+                clips.append(VideoClip(assetID:asset.id,trimEnd:3,sourceKind:.image))
             }
         }
-        guard !videos.isEmpty else{throw AgentServiceError.invalidArguments("项目中还没有视频原件；仅有图片或音频时不能创建视频时间线。请先用 import_asset 导入视频。")}
-        let recipe=VideoRecipe(clips:videos.map{VideoClip(assetID:$0.id,trimEnd:$0.duration)})
+        guard !clips.isEmpty else{throw AgentServiceError.invalidArguments("项目中还没有可用画面原件，请先导入图片或视频；音频只能作为独立音轨。")}
+        let recipe=VideoRecipe(clips:clips)
         try recipe.validate()
-        let total=videos.reduce(0){$0+($1.duration ?? 0)}
+        let total=clips.reduce(0){$0+($1.trimEnd ?? 0)-$1.trimStart}
         guard total.isFinite,total<=86_400 else{throw VideoRenderError.invalidRecipe("时间线超过可处理范围。")}
         try Task.checkCancellation()
         return try await library.createProject(title:name,kind:.video,assetIDs:recipe.assetIDs,recipe:recipe)

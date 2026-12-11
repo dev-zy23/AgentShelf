@@ -3,6 +3,7 @@ import Foundation
 import CryptoKit
 import Darwin
 import AgentShelfCore
+import AVFoundation
 
 /// Portable snapshots contain relative files, never library paths or account configuration.
 /// Import publishes a new, fully linked workspace after every dependency has been checked.
@@ -245,8 +246,18 @@ public actor AgentExchangeService {
             func checkTrim(_ id: String, _ start: Double, _ end: Double?) throws {
                 guard let duration = inspected[id]?.duration, start < duration, (end ?? duration) <= duration + 0.001 else { throw MediaError.invalid("时间线截取范围超出包内素材的真实时长。") }
             }
-            for clip in recipe.clips { try checkTrim(clip.assetID, clip.trimStart, clip.trimEnd) }
-            for clip in recipe.audioClips { try checkTrim(clip.assetID, clip.trimStart, clip.trimEnd) }
+            for clip in recipe.clips {
+                let expected:MediaKind = clip.resolvedSourceKind == .image ? .image:.video
+                guard inspected[clip.assetID]?.kind == expected else{throw MediaError.invalid("图片或视频片段的 sourceKind 与包内真实原件不一致。")}
+                if expected == .video {try checkTrim(clip.assetID, clip.trimStart, clip.trimEnd)}
+            }
+            for clip in recipe.audioClips {
+                try checkTrim(clip.assetID, clip.trimStart, clip.trimEnd)
+                guard let entry=bundle.assets.first(where:{$0.id==clip.assetID}),
+                      !(try await AVURLAsset(url:stage.appendingPathComponent(entry.file)).loadTracks(withMediaType:.audio)).isEmpty else {
+                    throw MediaError.invalid("独立音轨引用的包内原件没有可读取的声音轨道。")
+                }
+            }
         }
         ready = true
         return Staged(stage: stage, bundle: bundle)
@@ -302,7 +313,8 @@ public actor AgentExchangeService {
             } else if value.kind == .video {
                 let recipe = try value.decodeRecipe(VideoRecipe.self); try recipe.validate()
                 guard try MediaJSON(recipe) == value.recipe, Set(recipe.assetIDs) == Set(value.assetIDs), value.id == bundle.project.videoProjectID,
-                      recipe.clips.allSatisfy({ kinds[$0.assetID] == .video }), recipe.audioClips.allSatisfy({ kinds[$0.assetID] == .audio || kinds[$0.assetID] == .video }) else { throw MediaError.invalid("视频编辑参数或原件引用无效。") }
+                      recipe.clips.allSatisfy({ kinds[$0.assetID] == ($0.resolvedSourceKind == .image ? .image:.video) }),
+                      recipe.audioClips.allSatisfy({ kinds[$0.assetID] == .audio || kinds[$0.assetID] == .video }) else { throw MediaError.invalid("视频编辑参数或原件引用无效。") }
             } else { throw MediaError.invalid("不支持此编辑项目类型。") }
         }
         let artifactKinds = Dictionary(uniqueKeysWithValues: bundle.artifacts.map { ($0.id, $0.kind) })

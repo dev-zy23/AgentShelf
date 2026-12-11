@@ -69,9 +69,19 @@ enum MediaCommands {
             } else { association = nil }
             guard let assetID=o.values["--asset"] else{throw MediaError.invalid("请用 --asset 指定已导入的图片或视频。")}
             guard let asset=try await library.listAssets().first(where:{$0.id==assetID}) else{throw MediaError.notFound}
+            // An image still defaults to its image editor. Only an explicit
+            // video recipe requests a slideshow or mixed-media timeline.
+            let explicitVideo:VideoRecipe?
+            if let path=o.values["--file"],asset.kind == .image {
+                let raw=try JSONDecoder().decode(MediaJSON.self,from:MediaFiles.read(url(path)))
+                if case .object(let fields)=raw,fields["clips"] != nil {explicitVideo=try videoRecipe(url(path))}
+                else {explicitVideo=nil}
+            } else {explicitVideo=nil}
             let parent: CreativeProject?
             if let association {
-                guard asset.kind == .video else { throw MediaError.unsupported("--project 关联仅支持视频剪辑文档，图片请在创作项目中逐张精修。") }
+                guard asset.kind == .video || (asset.kind == .image && explicitVideo != nil) else {
+                    throw MediaError.unsupported("图片原件默认创建精修文档；关联图片视频时间线需用 --file 显式提供视频配方。")
+                }
                 let current = try await projects.load(id: association.id)
                 guard current.revision == association.revision else { throw MediaError.conflict }
                 guard current.videoProjectID == nil else { throw MediaError.invalid("该创作项目已有剪辑时间线；请读取现有文档继续编辑，不创建或替换其他时间线。") }
@@ -79,13 +89,13 @@ enum MediaCommands {
                 parent = current
             } else { parent = nil }
             let result:MediaProject
-            if asset.kind == .image {
+            if asset.kind == .image,explicitVideo == nil {
                 let recipe=try o.values["--file"].map{try imageRecipe(url($0))} ?? ImageRecipe()
                 result=try await library.createProject(title:o.values["--title"] ?? asset.displayName,kind:.image,assetIDs:[assetID],recipe:recipe)
-            } else if asset.kind == .video {
-                let recipe=try o.values["--file"].map{try videoRecipe(url($0))} ?? VideoRecipe(clips:[VideoClip(assetID:assetID)])
+            } else if asset.kind == .video || explicitVideo != nil {
+                let recipe=try explicitVideo ?? o.values["--file"].map{try videoRecipe(url($0))} ?? VideoRecipe(clips:[VideoClip(assetID:assetID)])
                 try recipe.validate()
-                if let parent { try await validateAssociationRecipe(recipe, parent: parent, library: library) }
+                try await MediaEditingAgentService.validateVideoRecipeSources(recipe,library:library,allowedAssetIDs:parent?.assetIDs)
                 result=try await library.createProject(title:o.values["--title"] ?? asset.displayName,kind:.video,assetIDs:recipe.assetIDs,recipe:recipe)
             } else {throw MediaError.unsupported("声音素材请作为视频配方中的独立音轨使用。")}
             if let association {
@@ -118,7 +128,10 @@ enum MediaCommands {
             var project=try await library.project(id:o.positionals[0])
             guard project.revision==revision else{throw MediaError.conflict}
             if project.kind == .image {try project.setRecipe(imageRecipe(url(path)))}
-            else if project.kind == .video {let recipe=try videoRecipe(url(path));try project.setRecipe(recipe);project.assetIDs=recipe.assetIDs}
+            else if project.kind == .video {
+                let recipe=try videoRecipe(url(path));try await MediaEditingAgentService.validateVideoRecipeSources(recipe,library:library)
+                try project.setRecipe(recipe);project.assetIDs=recipe.assetIDs
+            }
             else{throw MediaError.unsupported("此项目尚无编辑配方。") }
             if let title=o.values["--title"]{project.title=title}
             try emit(await library.saveProject(project,expectedRevision:revision))
@@ -138,6 +151,7 @@ enum MediaCommands {
                 output=try await ImageRenderer().export(sourceURL:source,recipe:recipe,to:url(path),format:format).url
             } else if project.kind == .video {
                 let recipe=try project.decodeRecipe(VideoRecipe.self);try recipe.validate()
+                try await MediaEditingAgentService.validateVideoRecipeSources(recipe,library:library)
                 var assets:[String:URL]=[:];for id in recipe.assetIDs{assets[id]=try await library.assetURL(id:id)}
                 output=try await VideoRenderer().export(recipe:recipe,assets:assets,to:url(path))
             } else{throw MediaError.unsupported("此项目没有可用渲染器。")}
@@ -154,14 +168,6 @@ enum MediaCommands {
             let result=try await VideoRenderer().exportCover(videoURL:source,time:recipe.coverTime,to:url(path))
             try emit(await library.registerArtifact(file:result,project:project,kind:.image))
         default: throw MediaError.invalid("未知 media 命令，请运行 agentshelf media --help。")
-        }
-    }
-    private static func validateAssociationRecipe(_ recipe: VideoRecipe, parent: CreativeProject, library: MediaLibrary) async throws {
-        guard Set(recipe.assetIDs).isSubset(of: Set(parent.assetIDs)) else { throw MediaError.invalid("配方引用了不属于该创作项目的原件，请先关联所有片段与声音素材。") }
-        let assets = Dictionary(uniqueKeysWithValues: try await library.listAssets().map { ($0.id, $0) })
-        guard recipe.clips.allSatisfy({ assets[$0.assetID]?.kind == .video }),
-              recipe.audioClips.allSatisfy({ assets[$0.assetID]?.kind == .audio || assets[$0.assetID]?.kind == .video }) else {
-            throw MediaError.invalid("视频片段必须引用视频，声音轨必须引用音频或含声音的视频原件。")
         }
     }
     private struct AssetInspection: Encodable {let asset:MediaAsset;let filePath:String}
@@ -189,7 +195,7 @@ enum MediaCommands {
       agentshelf media assets --json
       agentshelf media asset 素材ID --json
       agentshelf media create --asset 素材ID --title 名称 [--file 配方.json] --json
-      agentshelf media create --asset 视频素材ID --project 创作项目ID --project-revision N [--file 配方.json] --json
+      agentshelf media create --asset 图片或视频素材ID --project 创作项目ID --project-revision N [--file 配方.json] --json
       agentshelf media projects [--kind image|video] --json
       agentshelf media show 项目ID --json
       agentshelf media context 项目ID
@@ -202,6 +208,7 @@ enum MediaCommands {
     配方是 show 输出中的 recipe 对象。修改需要准确修订号；导出不覆盖已有文件。
     media create 默认只创建独立媒体编辑文档，不会自动成为创作项目的剪辑时间线。
     创作项目使用 agent create_video_project / attach_video_project 工具，或成对提供 --project 和 --project-revision。
-    关联仅支持视频；已有时间线不会被替换，配方全部原件须属于所选创作项目。
+    图片默认创建图片精修文档；提供含 clips 的完整视频配方时可创建图片或混合时间线。
+    图片片段需 sourceKind:image 和明确 trimEnd 展示时长。已有时间线不会被替换，关联时全部原件须属于所选创作项目。
     """
 }

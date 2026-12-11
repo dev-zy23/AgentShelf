@@ -23,6 +23,14 @@ enum MediaAgentValidation {
               Set(recipe.assetIDs).isSubset(of:Set(project.assetIDs)) else {
             throw AgentServiceError.invalidArguments("视频配方含未知字段、不一致的原件引用，或使用了创作项目之外的素材。")
         }
+        try await validateVideoSources(recipe,library:library,allowedAssetIDs:project.assetIDs)
+        return recipe
+    }
+    static func validateVideoSources(_ recipe:VideoRecipe,library:MediaLibrary,allowedAssetIDs:[String]?=nil)async throws {
+        try recipe.validate()
+        if let allowedAssetIDs, !Set(recipe.assetIDs).isSubset(of:Set(allowedAssetIDs)) {
+            throw AgentServiceError.invalidArguments("视频配方使用了创作项目之外的原件。")
+        }
         let all=try await library.listAssets(),byID=Dictionary(uniqueKeysWithValues:all.map{($0.id,$0)})
         func source(_ id:String)throws->MediaAsset {
             guard let asset=byID[id] else{throw VideoRenderError.missingAsset(id)};return asset
@@ -37,9 +45,13 @@ enum MediaAgentValidation {
         for clip in recipe.clips {
             try Task.checkCancellation()
             let asset=try source(clip.assetID)
-            guard asset.kind == .video else{throw AgentServiceError.invalidArguments("画面片段必须引用视频原件。")}
+            let expected:MediaKind = clip.resolvedSourceKind == .image ? .image:.video
+            guard asset.kind == expected else{throw AgentServiceError.invalidArguments("画面片段 sourceKind 必须与图片或视频原件真实类型一致。")}
             _ = try await library.assetURL(id:asset.id)
-            total += try duration(asset,start:clip.trimStart,end:clip.trimEnd)/clip.speed
+            if expected == .image {
+                guard let end=clip.trimEnd else{throw AgentServiceError.invalidArguments("图片片段必须通过 trimEnd 指定展示时长。")}
+                total += (end-clip.trimStart)/clip.speed
+            } else {total += try duration(asset,start:clip.trimStart,end:clip.trimEnd)/clip.speed}
         }
         guard total.isFinite,total>0,total<=86_400 else{throw VideoRenderError.invalidRecipe("时间线超过可处理范围。")}
         for clip in recipe.audioClips {
@@ -52,7 +64,6 @@ enum MediaAgentValidation {
                 throw AgentServiceError.invalidArguments("独立音轨引用的原件没有可读取的声音轨道。")
             }
         }
-        return recipe
     }
     static func validateMetadata(_ document:MediaProject,kind:MediaKind)throws {
         try MediaFiles.validateID(document.id)

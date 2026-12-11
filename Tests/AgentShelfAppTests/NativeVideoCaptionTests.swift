@@ -9,6 +9,30 @@ import AgentShelfMedia
 
 @MainActor
 final class NativeVideoCaptionTests: XCTestCase {
+    func testPopAnimationFollowsPausedSeeksAndBackwardSeekOnTheSynchronizedClock() async throws {
+        let f = try await fixture()
+        var recipe = f.preview.recipe
+        recipe.texts[0].animation = VideoTextAnimation(enter: .pop, exit: .pop, enterDuration: 0.25, exitDuration: 0.25)
+        let animated = try f.preview.updatingCaptions(recipe: recipe)
+        let state = CaptionTestState(player: f.player, preview: animated)
+        let window = host(state, size: CGSize(width: 640, height: 360))
+        let native = try await mounted(window, player: f.player)
+        let layer = try caption(native, id: "caption-one")
+        XCTAssertNotNil(layer.animation(forKey: "timed-caption-scale"))
+        for (time, lower, upper) in [(0.44, 0.64, 0.95), (0.55, 1.02, 1.14),
+                                      (0.8, 0.99, 1.01), (1.16, 0.64, 0.96), (0.44, 0.64, 0.95)] {
+            try await seek(f.player, to: time)
+            try await wait {
+                CATransaction.flush()
+                guard let presentation = layer.presentation() else { return false }
+                return presentation.opacity > 0.95 && presentation.transform.m11 >= lower && presentation.transform.m11 <= upper
+            }
+            XCTAssertEqual(f.player.rate, 0)
+        }
+        try await seek(f.player, to: 1.4)
+        try await wait { CATransaction.flush(); return (layer.presentation()?.opacity ?? 1) < 0.05 }
+    }
+
     func testCaptionCanvasFollowsTheActualLetterboxedVideoBoundsAndResizesWithoutStretching() async throws {
         let f = try await fixture(), state = CaptionTestState(player: f.player, preview: f.preview)
         let window = host(state, size: CGSize(width: 640, height: 480))

@@ -160,6 +160,7 @@ final class VideoStudioViewModel: ObservableObject {
         _ = try current.decodeRecipe(VideoRecipe.self)
         try await switchProject(current)
     }
+    func clearSelection() async throws { try await switchProject(nil) }
     private func switchProject(_ selected: MediaProject?) async throws {
         guard !working else { throw MediaError.invalid("视频正在处理。请等待完成，或先点“取消”再切换作品。") }
         guard !switching, !terminating else { throw MediaError.invalid("正在保存当前视频作品，请稍候。") }
@@ -183,7 +184,7 @@ final class VideoStudioViewModel: ObservableObject {
     }
     @discardableResult func createFromAssets(_ values: [MediaAsset], title: String = "新视频作品") async throws -> MediaProject {
         guard !working, !switching, !terminating else { throw MediaError.invalid("请先结束当前视频操作。") }
-        guard values.contains(where: { $0.kind == .video || $0.kind == .audio }) else { throw MediaError.invalid("请选择至少一个视频或音频素材。") }
+        guard !values.isEmpty else { throw MediaError.invalid("请选择图片、视频或音频素材。") }
         try await switchProject(nil)
         guard !terminating else { throw CancellationError() }
         self.title = title
@@ -192,9 +193,9 @@ final class VideoStudioViewModel: ObservableObject {
     }
     func addAssets(_ values: [MediaAsset]) {
         guard !terminating, !switching else { return }
-        for value in values where value.kind != .image {
+        for value in values {
             if !assets.contains(where: { $0.id == value.id }) { assets.append(value) }
-            if value.kind == .video { addVideo(value) } else { addAudio(value, role: .narration) }
+            if value.kind == .audio { addAudio(value, role: .narration) } else { addVideo(value) }
         }
     }
     /// Reads the live value after all earlier saves and recording commits have
@@ -356,8 +357,8 @@ final class VideoStudioViewModel: ObservableObject {
     }
     func importMedia() {
         guard !working, !recording, !terminating, !switching else { return }
-        let panel = NSOpenPanel(); panel.title = "导入视频或音频原件"
-        panel.allowedContentTypes = [.movie, .audio]; panel.allowsMultipleSelection = true
+        let panel = NSOpenPanel(); panel.title = "导入图片、视频或音频原件"
+        panel.allowedContentTypes = [.image, .movie, .audio]; panel.allowsMultipleSelection = true
         guard panel.runModal() == .OK else { return }
         let urls = panel.urls
         working = true; progress = 0; phase = "正在复制并检查原始素材"; error = nil
@@ -370,7 +371,7 @@ final class VideoStudioViewModel: ObservableObject {
                         Task { @MainActor in self?.progress = (Double(index) + fraction) / Double(urls.count) }
                     }
                     assets = try await library.listAssets()
-                    if value.kind == .video { addVideo(value) }
+                    if value.kind == .video || value.kind == .image { addVideo(value) }
                     else if value.kind == .audio { addAudio(value, role: .narration) }
                 }
                 notice = "已导入私有媒体库，可继续添加多个画面和音轨。"
@@ -379,8 +380,9 @@ final class VideoStudioViewModel: ObservableObject {
         }
     }
     func addVideo(_ value: MediaAsset) {
-        guard value.kind == .video, !terminating else { return }
-        recipe.clips.append(VideoClip(assetID: value.id, trimEnd: value.duration))
+        guard value.kind == .video || value.kind == .image, !terminating else { return }
+        recipe.clips.append(VideoClip(assetID: value.id, trimEnd: value.kind == .image ? 3 : value.duration,
+            sourceKind: value.kind == .image ? .image : nil, motion: value.kind == .image ? .zoomIn : nil))
         scheduleSave()
     }
     func addAudio(_ value: MediaAsset, role: VideoAudioRole) {
@@ -593,7 +595,7 @@ struct VideoStudioView: View {
     }
     private var visibleAssets: [MediaAsset] {
         let allowed = assetIDs ?? (embedded ? Set(model.project?.assetIDs ?? []) : nil)
-        return model.assets.filter { $0.kind != .image && (allowed?.contains($0.id) ?? true) }
+        return model.assets.filter { allowed?.contains($0.id) ?? true }
     }
     var body: some View {
         HSplitView {
@@ -642,8 +644,8 @@ struct VideoStudioView: View {
             ProgressView("正在准备视频预览…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ContentUnavailableView(model.recipe.clips.isEmpty ? "导入视频，开始制作" : "预览暂未就绪",
-                systemImage: "film.stack", description: Text(model.recipe.clips.isEmpty ? "添加片段与音轨，修改后自动预览。" : "检查下方提示，或点击“刷新预览”重试。"))
+            ContentUnavailableView(model.recipe.clips.isEmpty ? "添加图片或视频，开始制作" : "预览暂未就绪",
+                systemImage: "film.stack", description: Text(model.recipe.clips.isEmpty ? "图片可做动态片段，文字可设置弹入弹出；修改后自动预览。" : "检查下方提示，或点击“刷新预览”重试。"))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -668,14 +670,18 @@ struct VideoStudioView: View {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(visibleAssets) { asset in
                         VStack(alignment: .leading, spacing: 4) {
-                            Label(asset.displayName, systemImage: asset.kind == .video ? "video" : "waveform").lineLimit(2)
-                            Text(String(format: "%.1f 秒", asset.duration ?? 0)).font(.caption)
-                            Text("已添加音轨：\(model.recipe.audioClips.filter { $0.assetID == asset.id }.count) 条")
-                                .font(.caption)
+                            Label(asset.displayName, systemImage: asset.kind == .image ? "photo" : asset.kind == .video ? "video" : "waveform").lineLimit(2)
+                            if asset.kind == .image { Text("图片 · 默认 3 秒，可调整时长与动效").font(.caption) }
+                            else {
+                                Text(String(format: "%.1f 秒", asset.duration ?? 0)).font(.caption)
+                                Text("已添加音轨：\(model.recipe.audioClips.filter { $0.assetID == asset.id }.count) 条").font(.caption)
+                            }
                             HStack {
-                                if asset.kind == .video { Button("加画面") { model.addVideo(asset) } }
+                                if asset.kind == .video || asset.kind == .image { Button(asset.kind == .image ? "加为动态片段" : "加画面") { model.addVideo(asset) } }
+                                if asset.kind != .image {
                                 Menu("添加音轨…") {
                                     ForEach(VideoAudioRole.allCases, id: \.self) { role in Button(role.label) { model.addAudio(asset, role: role) } }
+                                }
                                 }
                             }.disabled(model.working)
                         }
@@ -736,11 +742,11 @@ struct VideoStudioView: View {
         case 0:
             LazyVStack(spacing: 12) {
                 ForEach($model.recipe.clips) { $clip in
-                    VideoClipEditor(clip: $clip, name: model.asset(clip.assetID)?.displayName ?? "素材不可用", duration: model.asset(clip.assetID)?.duration ?? 0,
+                    VideoClipEditor(clip: $clip, name: model.asset(clip.assetID)?.displayName ?? "素材不可用", duration: model.asset(clip.assetID)?.duration ?? 3,
                         onUp: { model.moveClip(clip.id, by: -1) }, onDown: { model.moveClip(clip.id, by: 1) },
                         onSplit: { model.splitClip(clip.id, at: $0) }, onRemove: { model.recipe.clips.removeAll { $0.id == clip.id } })
                 }
-                Text("片段按列表顺序无缝拼接。剪切时间使用原件秒数，淡入淡出使用变速后的时间线秒数。")
+                Text("图片和视频按列表顺序拼接。图片终点可调整显示时长，动效按每段时长播放；文字弹入弹出在“文字”中设置。")
             }
         case 1:
             VStack(spacing: 12) {
@@ -783,7 +789,7 @@ struct VideoStudioView: View {
             Text(String(format: "预计成片 %.2f 秒 · 多轨混音 · MP4", model.estimatedDuration))
             VideoNumberField("封面时间（秒）", value: $model.recipe.coverTime)
             HStack { Button("使用当前播放帧") { model.usePlaybackAsCover() }; Button("导出封面 PNG…") { model.exportCover() }.disabled(model.player == nil || model.working) }
-            Text("封面从合成后的成片提取，包含当时显示的标题和字幕。比例为创作预设，上传要求以各平台发布器为准。")
+            Text("PNG 封面保存选中时刻的一张图。要让封面动起来，在左侧把图片加为动态片段，再导出 MP4；上传封面仍是静态图。")
         }.textFieldStyle(.roundedBorder)
     }
 }
@@ -802,6 +808,11 @@ struct VideoStudioView: View {
                 VideoFieldGrid { VideoNumberField("起点（原件秒）", value: $clip.trimStart)
                     VideoNumberField("终点", value: Binding(get: { clip.trimEnd ?? duration }, set: { clip.trimEnd = $0 }))
                     VideoNumberField("倍速", value: $clip.speed) }
+                Picker("画面动效", selection: $clip.motion) {
+                    Text("无").tag(Optional<VideoClipMotion>.none)
+                    ForEach(VideoClipMotion.allCases, id: \.self) { Text($0.label).tag(Optional($0)) }
+                }.accessibilityLabel("画面动效")
+                if clip.resolvedSourceKind == .image { Text("图片片段：终点减去起点为显示时长，动效也可用于视频。").font(.caption) }
                 DisclosureGroup("分割、裁切与声音", isExpanded: $advanced) {
                     VideoFieldGrid { VideoNumberField("分割位置（原件秒）", value: $cut); Button("在此处分割") { onSplit(cut) }
                         Picker("旋转", selection: $clip.rotation) { ForEach([0, 90, 180, 270], id: \.self) { Text("\($0)°").tag($0) } }
@@ -833,8 +844,36 @@ struct VideoStudioView: View {
                 VideoFieldGrid { VStack(alignment: .leading) { Text("文字色"); BlackPlaceholderTextField("#FFFFFF", text: $value.colorHex) }
                     VStack(alignment: .leading) { Text("底色"); BlackPlaceholderTextField("留空为透明", text: Binding(get: { value.backgroundHex ?? "" }, set: { value.backgroundHex = $0.isEmpty ? nil : $0 })) }
                     Picker("对齐", selection: $value.alignment) { Text("左").tag(VideoTextAlignment.left); Text("居中").tag(VideoTextAlignment.center); Text("右").tag(VideoTextAlignment.right) } }
+                VideoFieldGrid {
+                    Picker("入场动画", selection: transition(enter: true)) { Text("无").tag(VideoTextTransition.none); Text("缩放弹入").tag(VideoTextTransition.pop) }
+                    Picker("出场动画", selection: transition(enter: false)) { Text("无").tag(VideoTextTransition.none); Text("缩放弹出").tag(VideoTextTransition.pop) }
+                    if value.animation?.enter == .pop { VideoNumberField("入场时长（秒）", value: animationDuration(enter: true)) }
+                    if value.animation?.exit == .pop { VideoNumberField("出场时长（秒）", value: animationDuration(enter: false)) }
+                }
+                Text("开始前不显示，入场从开始时间播放，出场在结束时间前完成；时长超过显示区间时自动压缩。").font(.caption)
             }
         }
+    }
+    private func transition(enter: Bool) -> Binding<VideoTextTransition> {
+        Binding(get: { enter ? value.animation?.enter ?? .none : value.animation?.exit ?? .none }, set: { effect in
+            var animation = value.animation ?? VideoTextAnimation()
+            if enter { animation.enter = effect } else { animation.exit = effect }
+            value.animation = animation.enter == .none && animation.exit == .none ? nil : animation
+        })
+    }
+    private func animationDuration(enter: Bool) -> Binding<Double> {
+        Binding(get: { enter ? value.animation?.enterDuration ?? 0.3 : value.animation?.exitDuration ?? 0.3 }, set: { duration in
+            var animation = value.animation ?? VideoTextAnimation()
+            if enter { animation.enterDuration = duration } else { animation.exitDuration = duration }
+            value.animation = animation
+        })
+    }
+}
+
+extension VideoClipMotion {
+    var label: String {
+        switch self { case .zoomIn: return "缓慢放大"; case .zoomOut: return "缓慢缩小"
+        case .panLeft: return "向左平移"; case .panRight: return "向右平移"; case .pop: return "缩放弹入" }
     }
 }
 

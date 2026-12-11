@@ -5,12 +5,12 @@
 <h1 align="center">AgentShelf</h1>
 
 <p align="center">Create locally. Edit your website. Work with your agent.</p>
-<p align="center"><strong>0.2.11 · macOS 14+ · GPL-3.0-only</strong></p>
+<p align="center"><strong>0.2.12 · macOS 14+ · GPL-3.0-only</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 
 AgentShelf is a native Mac workspace for creative projects, direct website editing and saved agent conversations. Keep images, video clips and social copy in one local project; edit a website from GitHub or a local folder; and hand revision-checked work to an agent through the shared CLI. The current interface is in Simplified Chinese.
 
-**0.2.11**: Fix a crash caused by overlapping video fade intervals. Picture and audio fades share exact time boundaries, and clips shorter than one timeline tick after trimming or speed changes return a clear error. Existing projects and source media remain compatible.
+**0.2.12**: Add timed pop-in and pop-out text animations, plus still-image video clips with zoom and pan motion. Live preview and MP4 export share the effects. Agent interfaces can read, edit and export the full recipe; original media and legacy projects are preserved.
 
 ## Features
 
@@ -49,7 +49,7 @@ The script builds for the current Mac's architecture and writes these artifacts 
 | `AgentShelf.app` | Native app, including `Contents/Helpers/agentshelf` |
 | `agentshelf` | Standalone CLI for terminals, scripts and agents |
 | `AgentShelf_AgentShelfWebsite.bundle` | Website resources for the standalone CLI; keep beside the CLI when moving it |
-| `AgentShelf-0.2.11-macOS-<architecture>.zip` | App archive generated with `--zip` |
+| `AgentShelf-0.2.12-macOS-<architecture>.zip` | App archive generated with `--zip` |
 
 Local build artifacts use ad-hoc signing. The script does not perform Developer ID signing or Apple notarization.
 

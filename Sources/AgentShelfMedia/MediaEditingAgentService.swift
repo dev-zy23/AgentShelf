@@ -24,6 +24,11 @@ public actor MediaEditingAgentService {
         self.library=library;self.projects=projects;self.publications=publications;self.directory=directory.standardizedFileURL
         self.beforeWrite=nil;self.afterWrite=nil
     }
+    /// Source checks shared by standalone CLI recipes and creative Agent tools.
+    /// Reading a candidate never saves a document or changes its owner/revision.
+    public static func validateVideoRecipeSources(_ recipe:VideoRecipe,library:MediaLibrary,allowedAssetIDs:[String]?=nil)async throws {
+        try await MediaAgentValidation.validateVideoSources(recipe,library:library,allowedAssetIDs:allowedAssetIDs)
+    }
     init(library:MediaLibrary,projects:CreativeProjectStore,publications:PublicationStore,directory:URL,
          beforeWrite:(@Sendable ()async throws->Void)?=nil,afterWrite:(@Sendable ()async throws->Void)?=nil) {
         self.library=library;self.projects=projects;self.publications=publications;self.directory=directory.standardizedFileURL
@@ -32,7 +37,7 @@ public actor MediaEditingAgentService {
     public static func tools()->[AgentToolDefinition] {
         let text:MediaJSON = .object(["type":.string("string")])
         let revision:MediaJSON = .object(["type":.string("integer"),"minimum":.number(1)])
-        let recipe:MediaJSON = .object(["type":.string("object"),"description":.string("先用 get_image_project/get_video_project 读取完整 *_project.recipe，保留其他字段后提交整个配方；未知字段或缺失字段会被拒绝。")])
+        let recipe:MediaJSON = .object(["type":.string("object"),"description":.string("先用 get_image_project 读取完整 image_project.recipe，保留其他字段后提交整个配方；未知字段或缺失字段会被拒绝。")])
         func tool(_ name:String,_ description:String,_ fields:[String:MediaJSON],_ required:[String])->AgentToolDefinition {
             .init(name:name,description:description,inputSchema:.object(["type":.string("object"),"properties":.object(fields),"required":.array(required.map{.string($0)}),"additionalProperties":.bool(false)]))
         }
@@ -41,10 +46,50 @@ public actor MediaEditingAgentService {
             tool("get_image_project","只读获取指定图片的完整配方；尚未创建时返回 not_ready，请先调用 create_image_project。",["project_id":text,"asset_id":text],["project_id","asset_id"]),
             tool("update_image_project","先读取完整图片配方，保留原字段后按创作项目和图片配方修订更新；不改原件。",["project_id":text,"expected_revision":revision,"asset_id":text,"image_revision":revision,"recipe":recipe,"title":text,"idempotency_key":text],["project_id","expected_revision","asset_id","image_revision","recipe"]),
             tool("get_video_project","只读获取已关联的完整视频配方；尚未关联时返回 not_ready，请先调用 create_video_project 或 attach_video_project。",["project_id":text],["project_id"]),
-            tool("update_video_project","先读取完整视频配方，保留片段、音轨和文字字段后按修订提交；只允许项目内素材。",["project_id":text,"expected_revision":revision,"video_revision":revision,"recipe":recipe,"title":text,"idempotency_key":text],["project_id","expected_revision","video_revision","recipe"]),
+            tool("update_video_project","先读取完整视频配方，保留片段、音轨和文字字段后按修订提交；图片片段显式 sourceKind:image，支持镜头运动和文字进出场动画，只允许项目内素材。",["project_id":text,"expected_revision":revision,"video_revision":revision,"recipe":videoRecipeSchema(),"title":text,"idempotency_key":text],["project_id","expected_revision","video_revision","recipe"]),
             tool("import_video_subtitles","读取本机 UTF-8 SRT 并只追加定时文字；已有手工标题和字幕保持原样。",["project_id":text,"expected_revision":revision,"video_revision":revision,"path":text,"idempotency_key":text],["project_id","expected_revision","video_revision","path"]),
             tool("export_video_subtitles","导出当前修订的全部定时文字（含标题）为 SRT 内容和私有输出文件，不修改时间线；SRT 不保存样式。",["project_id":text,"video_revision":revision],["project_id","video_revision"])
         ]
+    }
+    private static func videoRecipeSchema()->MediaJSON {
+        let string:MediaJSON = .object(["type":.string("string")]),boolean:MediaJSON = .object(["type":.string("boolean")])
+        func number(_ minimum:Double=0,_ maximum:Double?=nil,integer:Bool=false)->MediaJSON {
+            var fields:[String:MediaJSON]=["type":.string(integer ? "integer":"number"),"minimum":.number(minimum)]
+            if let maximum{fields["maximum"] = .number(maximum)};return .object(fields)
+        }
+        func choice(_ values:[String],integer:Bool=false)->MediaJSON {
+            .object(["type":.string(integer ? "integer":"string"),"enum":.array(values.map{integer ? .number(Double($0)!):.string($0)})])
+        }
+        func object(_ fields:[String:MediaJSON],_ required:[String])->MediaJSON {
+            .object(["type":.string("object"),"properties":.object(fields),"required":.array(required.map{.string($0)}),"additionalProperties":.bool(false)])
+        }
+        func array(_ item:MediaJSON,_ maximum:Int,_ minimum:Int=0)->MediaJSON {
+            .object(["type":.string("array"),"items":item,"maxItems":.number(Double(maximum)),"minItems":.number(Double(minimum))])
+        }
+        let rect=object(["x":number(0,1),"y":number(0,1),"width":number(0,1),"height":number(0,1)],["x","y","width","height"])
+        let animation=object(["enter":choice(["none","pop"]),"exit":choice(["none","pop"]),
+            "enterDuration":number(),"exitDuration":number()],["enter","exit","enterDuration","exitDuration"])
+        let clip=object(["id":string,"assetID":string,"trimStart":number(),"trimEnd":number(),"speed":number(0.25,4),
+            "rotation":choice(["0","90","180","270"],integer:true),"crop":rect,"contentMode":choice(["fit","fill"]),
+            "originalVolume":number(0,1),"fadeIn":number(),"fadeOut":number(),"sourceKind":choice(["image","video"]),
+            "motion":choice(["zoomIn","zoomOut","panLeft","panRight","pop"])],
+            ["id","assetID","trimStart","speed","rotation","crop","contentMode","originalVolume","fadeIn","fadeOut"])
+        let audio=object(["id":string,"assetID":string,"role":choice(["narration","ambience","music"]),"start":number(),
+            "trimStart":number(),"trimEnd":number(),"volume":number(0,1),"fadeIn":number(),"fadeOut":number()],
+            ["id","assetID","role","start","trimStart","volume","fadeIn","fadeOut"])
+        let caption=object(["id":string,"text":string,"start":number(),"end":number(),"x":number(0,1),"y":number(0,1),
+            "width":number(0,1),"fontSize":number(8,512),"colorHex":string,"backgroundHex":string,
+            "alignment":choice(["left","center","right"]),"fontName":string,"animation":animation],
+            ["id","text","start","end","x","y","width","fontSize","colorHex","alignment"])
+        var fields:[String:MediaJSON]=["formatVersion":number(1,1,integer:true),"clips":array(clip,512,1),
+            "audioClips":array(audio,128),"texts":array(caption,2048),"width":number(16,4096,integer:true),
+            "height":number(16,4096,integer:true),"frameRate":number(1,60,integer:true),"coverTime":number(),
+            "duckMusic":boolean,"duckedMusicVolume":number(0,1),"duckOriginalAudio":boolean]
+        // This is the full stored value; optional legacy fields stay optional.
+        let required=Array(fields.keys).sorted()
+        fields["clips"] = .object(["type":.string("array"),"items":clip,"minItems":.number(1),"maxItems":.number(512),
+            "description":.string("按顺序拼接。sourceKind 缺省为 video；图片必须显式 image 并指定 trimEnd，展示秒数=(trimEnd-trimStart)/speed。")])
+        return object(fields,required)
     }
     public func invoke(_ name:String,arguments:MediaJSON)async throws->MediaJSON {
         guard let tool=Self.tools().first(where:{$0.name==name}) else{throw AgentServiceError.unknownTool(name)}

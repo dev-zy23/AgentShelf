@@ -230,7 +230,7 @@ final class CreativeWorkspaceModel: ObservableObject {
             let projectDirectory=await store.directory
             let service=CreativeAgentService(library:library,projects:store,publications:publication.store,
                 directory:projectDirectory.deletingLastPathComponent().appendingPathComponent("Agent"))
-            let result=try await service.ensureVideoProject(projectID:value.id,expectedRevision:value.revision,title:value.title)
+            let result=try await service.ensureVideoProject(projectID:value.id,expectedRevision:value.revision,title:value.title,includeImages:false)
             guard case .object(let object)=result,let saved=object["project"] else{throw MediaError.invalid("视频时间线关联结果不完整。")}
             value=try saved.decode(CreativeProject.self)
         }
@@ -265,7 +265,7 @@ final class CreativeWorkspaceModel: ObservableObject {
                 if automatic {try Task.checkCancellation()}
                 if !automatic || video.project?.id != id || video.project?.revision != saved.revision {try await video.openProject(id:id)}
                 else {await video.load()}
-            }
+            } else { try await video.clearSelection() }
             if let id=desiredPublication {
                 let saved=try await publication.store.load(id:id)
                 if automatic {try Task.checkCancellation()}
@@ -278,7 +278,7 @@ final class CreativeWorkspaceModel: ObservableObject {
         } catch {
             if automatic,Task.isCancelled {throw error}
             if let previousImage {await image.select(previousImage)}else{try? await image.clearSelection()}
-            if let previousVideo {try? await video.openProject(id:previousVideo)}
+            if let previousVideo {try? await video.openProject(id:previousVideo)}else{try? await video.clearSelection()}
             if let previousPublication {try? await publication.selectDraft(id:previousPublication)}
             throw error
         }
@@ -355,6 +355,17 @@ final class CreativeWorkspaceModel: ObservableObject {
     private func quote(_ value:String)->String {"'"+value.replacingOccurrences(of:"'",with:"'\\''")+"'"}
     private func linkVideo() async throws {
         guard var value=current,let id=video.project?.id else{return};value.videoProjectID=id;try await save(value)
+    }
+    func createVideoFromImages() async {
+        guard !busy, current?.videoProjectID == nil, !images.isEmpty else { return }
+        busy = true; stage = "准备图片视频…"; defer { busy = false; stage = "" }
+        do {
+            try await flush()
+            _ = try await video.createFromAssets(images, title: title)
+            try await linkVideo()
+            try await scopePublication()
+            page = .video
+        } catch { self.error = error.localizedDescription }
     }
     func rename() async {
         guard !busy,var value=current else{return}
@@ -473,7 +484,21 @@ struct CreativeWorkspaceView: View {
     @ViewBuilder private var page:some View {
         switch model.page {
         case .image:if model.images.isEmpty{empty("添加图片后逐张精修")}else{ImageStudioView(model:model.image,embedded:true)}
-        case .video:if model.videos.isEmpty{empty("添加一个或多个视频后开始制作")}else{VideoStudioView(model:model.video,embedded:true,assetIDs:model.current?.assetIDs,subtitleTools:model.subtitleTools)}
+        case .video:
+            if model.current?.videoProjectID != nil || !model.videos.isEmpty {
+                VideoStudioView(model:model.video,embedded:true,assetIDs:model.current?.assetIDs,subtitleTools:model.subtitleTools)
+            } else if !model.images.isEmpty {
+                StudioWorkspaceFrame(id: "video.images") {
+                    HStack {
+                        Text("用图片制作动态视频").font(.headline)
+                        Button("从本项目图片创建视频") { Task { await model.createVideoFromImages() } }
+                        Spacer()
+                    }.padding(12)
+                } content: {
+                    Text("每张图片默认显示 3 秒，可以调整时长、放大、缩小、平移，再添加会弹入弹出的文字。原图片保留。")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(12)
+                }
+            } else { empty("添加图片或视频后开始制作") }
         case .publication:PublicationStudioView(model:model.publication,managesDraftSelection:false,importAction:model.chooseImport,
             projectDrafts:model.publicationChoices,selectProjectDraft:{id in Task{do{try await model.selectPublication(id)}catch{model.error=error.localizedDescription}}},
             createProjectDraft:{platform,format in Task{await model.collaboration.createDraft(platform:platform,format:format)}})

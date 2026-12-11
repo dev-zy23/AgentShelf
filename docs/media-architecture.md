@@ -55,3 +55,5 @@ JSON 索引适合本机规模、独立原子文档和 CAS 更新；不扩展问�
 0.2.1 界面约束：各工作页共享固定头部与填满剩余区域的布局，未导入素材时也不能改变操作栏位置。手机画布按 iPhone 15 显示比例 393×852 一次等比缩放，依据 [Apple 规格](https://support.apple.com/en-us/111831) 的 1179×2556 像素比例；这不是设备物理机身尺寸。
 
 编辑预览与导出共用片段几何、透明度和音量包络；字幕共用 CoreText 布局而非用另一套 UI 文字重排。[Apple 将 CoreAnimationTool 限于离线处理](https://developer.apple.com/documentation/avfoundation/avvideocomposition/animationtool)，故实时合成不包含该工具；字幕通过 [AVSynchronizedLayer](https://developer.apple.com/documentation/avfoundation/avsynchronizedlayer) 与播放器媒体时间同步。预览不保存配方或登记成品，持久化继续经过原有修订核对。
+
+0.2.12 将文字动画保存在可选 `VideoTextAnimation`，由共享字幕图层使用 `transform.scale` 关键帧呈现。图片视频片段显式声明 `sourceKind:image` 及虚拟结束时间；短恒定图像源经 AVComposition 拉伸，不按整段时长反复编码，片段动效复用输出画布上的几何变换。私有源文件随合成存活，失败、取消及最终释放后清理；不修改图片原件、既有 MP4 或项目包媒体。图片和视频可混排，独立标题仍可定时弹入弹出；PNG 封面保留静态单帧的语义。
